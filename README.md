@@ -8,9 +8,11 @@ Desktop-App zur Live-Begleitung komplexer, mehrtägiger Sitzungen auf macOS und 
 - Sitzung live steuern: OnAir mit Beenden-Dialog, Pause, Vorwärts- und Rückwärts-Triggern
 - Plan-/Ist-Zeiten und voraussichtliches Sitzungsende anzeigen
 - Zukünftige Zeilen verschieben, als Block auswählen, auf Halt setzen oder bearbeiten
+- Zukünftige TOPs per Rechtsklick parken, zusätzliche Excel-Listen in den TOP-Parkplatz laden und Positionen ans Agenda-Ende zurückholen
 - Reduzierte Beameransicht auf einem externen Monitor anzeigen
 - Schreibgeschützte LAN-Browseransicht mit kopierbarem Zugangslink bereitstellen
 - Sitzungsstand lokal sichern und ein AsRun-Log als PDF exportieren
+- Vollständigen Projektstand inklusive TOP-Parkplatz als `.sitzungsbuddy`-Datei speichern und laden
 
 ## Tech-Stack
 
@@ -38,6 +40,10 @@ npm run tauri dev
 ```
 
 Hinweis: `tauri dev` räumt Port `1420` automatisch frei.
+
+## Projektdateien
+
+Über die Diskette im Kopfbereich wird der vollständige Sitzungsstand als `.sitzungsbuddy`-Datei gespeichert; der Ordner-Knopf lädt ihn wieder. Dazu gehören Agenda, TOP-Parkplatz, Plan- und Ist-Zeiten, getriggerte Positionen sowie Sitzungstitel und -daten. Eine beim Speichern laufende Sitzung wird nach dem Laden zunächst pausiert, damit die Zeit zwischen Speichern und Fortsetzen nicht mitgezählt wird. Projektdateien sind lesbares JSON und nicht verschlüsselt.
 
 ## LAN-Ansicht
 

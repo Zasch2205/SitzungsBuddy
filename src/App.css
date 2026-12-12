@@ -426,7 +426,20 @@ p {
 .actionMainButtons {
   display: flex;
   flex-direction: column;
+  align-items: flex-end;
   gap: 0.65rem;
+}
+
+.importActionRow {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+}
+
+.projectActionRow {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
 }
 
 .moveControlInline {
@@ -500,6 +513,31 @@ p {
 
 .importButton {
   background: #1e6b3f;
+  color: #fff;
+}
+
+.parkingHeaderButton {
+  background: #315d83;
+  color: #fff;
+}
+
+.parkingSvg {
+  width: 2.7rem;
+  height: 2.7rem;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.projectSaveButton {
+  background: #315d83;
+  color: #fff;
+}
+
+.projectLoadButton {
+  background: #50718d;
   color: #fff;
 }
 
@@ -675,6 +713,30 @@ p {
   font-size: 3rem;
 }
 
+.agendaCardHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.8rem;
+}
+
+.parkingOpenButton {
+  border: 2px solid #315d83;
+  border-radius: 0.65rem;
+  background: #e7f0f8;
+  color: #173c5f;
+  padding: 0.4rem 0.7rem;
+  font: inherit;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.parkingOpenButton:hover,
+.parkingOpenButton:focus-visible {
+  background: #d5e8f7;
+  outline: 2px solid #315d83;
+}
+
 .hint {
   font-size: 1.35rem;
   color: #59708a;
@@ -717,6 +779,15 @@ p {
 .agendaContextMenu button:focus-visible {
   background: #fbe6eb;
   outline: none;
+}
+
+.agendaContextMenu .parkingMenuAction {
+  color: #173c5f;
+}
+
+.agendaContextMenu .parkingMenuAction:hover,
+.agendaContextMenu .parkingMenuAction:focus-visible {
+  background: #e7f0f8;
 }
 
 .agendaItem {
@@ -1144,6 +1215,108 @@ p {
 
 .settingsModal h3 {
   font-size: 1.45rem;
+}
+
+.parkingModal {
+  width: min(62rem, 100%);
+  max-height: calc(100vh - 2rem);
+}
+
+.parkingHeader,
+.parkingToolbar,
+.parkingItem {
+  display: flex;
+  align-items: center;
+  gap: 0.7rem;
+}
+
+.parkingHeader {
+  justify-content: space-between;
+}
+
+.parkingHeader p,
+.parkingInfo {
+  color: #42617e;
+  font-size: 0.92rem;
+}
+
+.parkingInfo {
+  border-radius: 0.45rem;
+  background: #e7f0f8;
+  padding: 0.45rem 0.6rem;
+}
+
+.parkingList {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+}
+
+.parkingItem,
+.parkingEmpty {
+  border: 1px solid #c8dcf5;
+  border-radius: 0.65rem;
+  background: #f8fbff;
+  padding: 0.6rem;
+}
+
+.parkingItem {
+  justify-content: space-between;
+}
+
+.parkingItemLabel {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  color: #263c53;
+}
+
+.parkingItemLabel strong {
+  overflow-wrap: anywhere;
+}
+
+.parkingKind {
+  border-radius: 999px;
+  background: #dceaf7;
+  padding: 0.15rem 0.45rem;
+  font-size: 0.78rem;
+  font-weight: 700;
+}
+
+.parkingItem .settingsButton {
+  flex-shrink: 0;
+}
+
+.parkingDraftRow {
+  background: #fffdf1;
+}
+
+.parkingTopInput {
+  width: 6.5rem;
+}
+
+.parkingTitleInput {
+  min-width: 8rem;
+  flex: 1;
+}
+
+.parkingDurationInput {
+  width: 7rem;
+}
+
+@media (max-width: 700px) {
+  .parkingHeader,
+  .parkingItem,
+  .parkingDraftRow {
+    flex-wrap: wrap;
+  }
 }
 
 .settingsField {

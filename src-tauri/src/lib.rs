@@ -1,6 +1,7 @@
 use base64::{engine::general_purpose, Engine as _};
 use std::{
     fs,
+    io::Read,
     path::Path,
     sync::{LazyLock, Mutex},
 };
@@ -105,6 +106,48 @@ fn save_pdf_file(path: String, base64_data: String) -> Result<(), String> {
         .map_err(|_| "PDF konnte nicht gespeichert werden.".to_string())
 }
 
+const MAX_PROJECT_FILE_BYTES: usize = 5 * 1024 * 1024;
+
+fn is_project_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("sitzungsbuddy"))
+}
+
+#[tauri::command]
+fn save_project_file(path: String, contents: String) -> Result<(), String> {
+    let target_path = Path::new(&path);
+    if !is_project_path(target_path) {
+        return Err("Bitte eine .sitzungsbuddy-Datei als Ziel wählen.".to_string());
+    }
+    if contents.len() > MAX_PROJECT_FILE_BYTES {
+        return Err("Die Projektdatei ist zu groß (maximal 5 MB).".to_string());
+    }
+
+    fs::write(target_path, contents)
+        .map_err(|_| "Projekt konnte nicht gespeichert werden.".to_string())
+}
+
+#[tauri::command]
+fn load_project_file(path: String) -> Result<String, String> {
+    let source_path = Path::new(&path);
+    if !is_project_path(source_path) {
+        return Err("Bitte eine .sitzungsbuddy-Datei auswählen.".to_string());
+    }
+
+    let file = fs::File::open(source_path)
+        .map_err(|_| "Projektdatei konnte nicht geöffnet werden.".to_string())?;
+    let mut contents = String::new();
+    file.take((MAX_PROJECT_FILE_BYTES + 1) as u64)
+        .read_to_string(&mut contents)
+        .map_err(|_| "Projektdatei ist keine gültige Textdatei.".to_string())?;
+    if contents.len() > MAX_PROJECT_FILE_BYTES {
+        return Err("Die Projektdatei ist zu groß (maximal 5 MB).".to_string());
+    }
+
+    Ok(contents)
+}
+
 #[tauri::command]
 fn set_on_air_mode(enabled: bool) -> Result<(), String> {
     if enabled {
@@ -131,6 +174,8 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             save_pdf_file,
+            save_project_file,
+            load_project_file,
             set_on_air_mode,
             lan_view::start_lan_view,
             lan_view::stop_lan_view,

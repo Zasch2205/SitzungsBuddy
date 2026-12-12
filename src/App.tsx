@@ -11,7 +11,7 @@ import {
 import { invoke } from "@tauri-apps/api/core";
 import { availableMonitors, getCurrentWindow, primaryMonitor } from "@tauri-apps/api/window";
 import { WebviewWindow } from "@tauri-apps/api/webviewWindow";
-import { save } from "@tauri-apps/plugin-dialog";
+import { open, save } from "@tauri-apps/plugin-dialog";
 import { jsPDF } from "jspdf";
 import readXlsxFile from "read-excel-file/browser";
 import helpOverviewImage from "./assets/help-overview.png";
@@ -45,6 +45,7 @@ type AsRunFilter = "completed" | "all";
 type DropPosition = "before" | "after";
 type AgendaContextMenu = { itemId: string; x: number; y: number };
 type MoveSelection = { anchorId: string; itemIds: string[] };
+type ParkingDraft = { top: string; title: string; duration: string };
 type LanViewRow = {
   kind: AgendaKind;
   state: AgendaState;
@@ -122,10 +123,14 @@ const maxImportSheetCount = 5;
 const maxImportCellCount = 20_000;
 const savedSessionStorageKey = "sitzungsbuddy.saved-session.v1";
 const savedSessionSchemaVersion = 1;
+const projectFileFormat = "sitzungsbuddy-project";
+const maxProjectFileBytes = 5 * 1024 * 1024;
+const maxProjectAgendaItems = 10_000;
 
 type PersistedSession = {
   savedAtMs: number;
   agenda: AgendaItem[];
+  parkedAgenda: AgendaItem[];
   onAir: boolean;
   isPaused: boolean;
   pauseStartedAtMs: number | null;
@@ -169,8 +174,12 @@ function readNonNegativeNumber(value: unknown, fallback = 0): number {
 }
 
 function parseSavedAgenda(rawAgenda: unknown): AgendaItem[] | null {
-  if (!Array.isArray(rawAgenda) || rawAgenda.length === 0) {
+  if (!Array.isArray(rawAgenda)) {
     return null;
+  }
+
+  if (rawAgenda.length === 0) {
+    return [];
   }
 
   const parsed = rawAgenda.map((rawItem, index) => {
@@ -199,7 +208,7 @@ function parseSavedAgenda(rawAgenda: unknown): AgendaItem[] | null {
     const dayFallback = kind === "placeholder" ? "" : "Tag 1";
     const day = sanitizeImportedText(String(rawItem.day ?? dayFallback), 64) || dayFallback;
     const topFallback = kind === "break" ? "PAUSE" : kind === "placeholder" || kind === "heading" ? "" : String(index + 1);
-    const top = sanitizeImportedText(String(rawItem.top ?? topFallback), 64) || topFallback;
+    const top = rawItem.top === "" ? "" : sanitizeImportedText(String(rawItem.top ?? topFallback), 64) || topFallback;
     const titleFallback = kind === "break" ? "Pause" : kind === "heading" ? "Überschrift" : kind === "placeholder" ? "" : `TOP ${top}`;
     const title = sanitizeImportedText(String(rawItem.title ?? titleFallback), 200) || titleFallback;
 
@@ -241,18 +250,27 @@ function normalizePersistedSession(rawRecord: Record<string, unknown>): Persiste
     return null;
   }
 
+  const parkedAgenda = rawRecord.parkedAgenda === undefined ||
+    (Array.isArray(rawRecord.parkedAgenda) && rawRecord.parkedAgenda.length === 0)
+    ? []
+    : parseSavedAgenda(rawRecord.parkedAgenda);
+  if (!parkedAgenda || new Set([...agenda, ...parkedAgenda].map((item) => item.id)).size !== agenda.length + parkedAgenda.length) {
+    return null;
+  }
+
   const parsedCurrentItemId =
     typeof rawRecord.currentItemId === "string" && agenda.some((item) => item.id === rawRecord.currentItemId)
       ? rawRecord.currentItemId
       : null;
 
-  const onAir = Boolean(rawRecord.onAir) && parsedCurrentItemId !== null;
+  const onAir = Boolean(rawRecord.onAir) && (rawRecord.currentItemId === null || parsedCurrentItemId !== null);
   const isPaused = onAir ? Boolean(rawRecord.isPaused) : false;
   const pauseStartedAtMs = isPaused ? readNullableNumber(rawRecord.pauseStartedAtMs) : null;
 
   return {
     savedAtMs: readNullableNumber(rawRecord.savedAtMs) ?? Date.now(),
     agenda,
+    parkedAgenda,
     onAir,
     isPaused,
     pauseStartedAtMs,
@@ -309,6 +327,49 @@ function parseSavedSession(rawValue: string | null): PersistedSession | null {
     }
 
     return normalizePersistedSession(maybeEnvelope);
+  } catch {
+    return null;
+  }
+}
+
+function buildProjectFile(snapshot: PersistedSession): string {
+  return JSON.stringify({ format: projectFileFormat, ...buildPersistedSessionEnvelope(snapshot) }, null, 2);
+}
+
+function parseProjectFile(contents: string): PersistedSession | null {
+  if (new TextEncoder().encode(contents).length > maxProjectFileBytes) {
+    return null;
+  }
+
+  try {
+    const parsed: unknown = JSON.parse(contents);
+    if (!isRecord(parsed) || parsed.format !== projectFileFormat || !isRecord(parsed.payload)) {
+      return null;
+    }
+
+    const agenda = parsed.payload.agenda;
+    const parkedAgenda = parsed.payload.parkedAgenda;
+    if (
+      !Array.isArray(agenda) || agenda.length > maxProjectAgendaItems ||
+      !Array.isArray(parkedAgenda) || parkedAgenda.length > maxProjectAgendaItems
+    ) {
+      return null;
+    }
+
+    const snapshot = parseSavedSession(contents);
+    if (!snapshot) {
+      return null;
+    }
+
+    if (!snapshot.onAir) {
+      return snapshot;
+    }
+
+    return {
+      ...snapshot,
+      isPaused: true,
+      pauseStartedAtMs: snapshot.isPaused ? snapshot.pauseStartedAtMs ?? snapshot.savedAtMs : snapshot.savedAtMs,
+    };
   } catch {
     return null;
   }
@@ -490,8 +551,38 @@ function ensurePdfExtension(path: string): string {
   return path.toLowerCase().endsWith(".pdf") ? path : `${path}.pdf`;
 }
 
+function ensureProjectExtension(path: string): string {
+  return path.toLowerCase().endsWith(".sitzungsbuddy") ? path : `${path}.sitzungsbuddy`;
+}
+
+async function readAgendaFromExcel(file: File) {
+  const workbookSheets = await readXlsxFile(file);
+  if (workbookSheets.length === 0 || workbookSheets.length > maxImportSheetCount) {
+    throw new Error("Workbook hat ungültige Anzahl Tabellen.");
+  }
+
+  const firstSheetData = workbookSheets[0]?.data;
+  if (!Array.isArray(firstSheetData)) {
+    throw new Error("Keine Tabelle in der Datei gefunden.");
+  }
+
+  const rowCount = firstSheetData.length;
+  const colCount = firstSheetData.reduce((maxCols: number, row: Array<unknown>) => Math.max(maxCols, row.length), 0);
+  if (rowCount * colCount > maxImportCellCount) {
+    throw new Error("Tabelle ist zu groß.");
+  }
+
+  const importedAgenda = buildImportedAgenda(firstSheetData);
+  if (importedAgenda.length === 0) {
+    throw new Error("Keine TOPs gefunden. Erwartet werden TOP in A, Titel in B, Dauer in C und Tag in D (ab Zeile 6).");
+  }
+
+  return { firstSheetData, importedAgenda };
+}
+
 function App() {
   const importInputRef = useRef<HTMLInputElement | null>(null);
+  const parkingImportInputRef = useRef<HTMLInputElement | null>(null);
   const agendaScrollAreaRef = useRef<HTMLElement | null>(null);
   const audienceWindowOpenedRef = useRef(false);
   const draggedItemIdRef = useRef<string | null>(null);
@@ -510,6 +601,10 @@ function App() {
   const isExternalView = isAudienceView;
 
   const [agenda, setAgenda] = useState<AgendaItem[]>(initialAgenda);
+  const [parkedAgenda, setParkedAgenda] = useState<AgendaItem[]>([]);
+  const [isParkingOpen, setIsParkingOpen] = useState(false);
+  const [parkingDraft, setParkingDraft] = useState<ParkingDraft | null>(null);
+  const [parkingInfo, setParkingInfo] = useState("");
   const [onAir, setOnAir] = useState(false);
   const [isPaused, setIsPaused] = useState(false);
   const [pauseStartedAtMs, setPauseStartedAtMs] = useState<number | null>(null);
@@ -534,6 +629,7 @@ function App() {
   const [settingsLocationDraft, setSettingsLocationDraft] = useState(meetingLocation);
   const [asRunFilter, setAsRunFilter] = useState<AsRunFilter>("all");
   const [importInfo, setImportInfo] = useState("");
+  const [projectBusy, setProjectBusy] = useState(false);
   const [editingDurationItemId, setEditingDurationItemId] = useState<string | null>(null);
   const [editingDurationValue, setEditingDurationValue] = useState("");
   const [editingTitleItemId, setEditingTitleItemId] = useState<string | null>(null);
@@ -768,6 +864,9 @@ function App() {
 
   const applySessionSnapshot = useCallback((snapshot: PersistedSession) => {
     setAgenda(normalizeOrder(snapshot.agenda));
+    setParkedAgenda(normalizeOrder(snapshot.parkedAgenda));
+    setIsParkingOpen(false);
+    setParkingDraft(null);
     setOnAir(snapshot.onAir);
     setIsPaused(snapshot.isPaused);
     setPauseStartedAtMs(snapshot.pauseStartedAtMs);
@@ -790,6 +889,43 @@ function App() {
     setNowMs(Date.now());
   }, []);
 
+  const captureSessionSnapshot = useCallback((savedAtMs: number): PersistedSession => ({
+    savedAtMs,
+    agenda,
+    parkedAgenda,
+    onAir,
+    isPaused,
+    pauseStartedAtMs,
+    sessionPausedMsTotal,
+    currentItemPausedMsTotal,
+    sessionStoppedAtMs,
+    currentItemStoppedAtMs,
+    sessionStartedAt,
+    currentItemId,
+    currentItemStartedAt,
+    meetingTitle,
+    meetingSubtitle,
+    meetingDate,
+    meetingLocation,
+  }), [
+    agenda,
+    parkedAgenda,
+    onAir,
+    isPaused,
+    pauseStartedAtMs,
+    sessionPausedMsTotal,
+    currentItemPausedMsTotal,
+    sessionStoppedAtMs,
+    currentItemStoppedAtMs,
+    sessionStartedAt,
+    currentItemId,
+    currentItemStartedAt,
+    meetingTitle,
+    meetingSubtitle,
+    meetingDate,
+    meetingLocation,
+  ]);
+
   // Das Operator-Fenster ist die einzige schreibende Quelle; die Beameransicht liest Snapshots.
   useEffect(() => {
     if (isExternalView) {
@@ -797,47 +933,13 @@ function App() {
     }
 
     try {
-      const envelope = buildPersistedSessionEnvelope({
-        savedAtMs: Date.now(),
-        agenda,
-        onAir,
-        isPaused,
-        pauseStartedAtMs,
-        sessionPausedMsTotal,
-        currentItemPausedMsTotal,
-        sessionStoppedAtMs,
-        currentItemStoppedAtMs,
-        sessionStartedAt,
-        currentItemId,
-        currentItemStartedAt,
-        meetingTitle,
-        meetingSubtitle,
-        meetingDate,
-        meetingLocation,
-      });
+      const envelope = buildPersistedSessionEnvelope(captureSessionSnapshot(Date.now()));
 
       window.localStorage.setItem(liveMirrorStorageKey, JSON.stringify(envelope));
     } catch {
       // ignore storage errors
     }
-  }, [
-    agenda,
-    currentItemId,
-    currentItemPausedMsTotal,
-    currentItemStartedAt,
-    currentItemStoppedAtMs,
-    isExternalView,
-    isPaused,
-    meetingDate,
-    meetingLocation,
-    meetingSubtitle,
-    meetingTitle,
-    onAir,
-    pauseStartedAtMs,
-    sessionPausedMsTotal,
-    sessionStartedAt,
-    sessionStoppedAtMs,
-  ]);
+  }, [captureSessionSnapshot, isExternalView]);
 
   useEffect(() => {
     if (!isExternalView) {
@@ -1363,6 +1465,7 @@ function App() {
       const snapshot: PersistedSession = {
         savedAtMs: timestamp,
         agenda: updatedAgenda,
+        parkedAgenda,
         onAir: false,
         isPaused: false,
         pauseStartedAtMs: null,
@@ -1396,6 +1499,7 @@ function App() {
     meetingSubtitle,
     meetingTitle,
     onAir,
+    parkedAgenda,
     pauseStartedAtMs,
     persistSessionSnapshot,
     sessionPausedMsTotal,
@@ -1501,7 +1605,7 @@ function App() {
   }, [agenda, currentItemId, isPaused, onAir, sessionStartedAt]);
 
   const hasCustomizedAgendaSetup = useMemo(() => {
-    if (!hasSameAgendaBlueprint(agenda, initialAgenda)) {
+    if (!hasSameAgendaBlueprint(agenda, initialAgenda) || parkedAgenda.length > 0) {
       return true;
     }
 
@@ -1511,12 +1615,118 @@ function App() {
       meetingDate !== defaultMeetingDateLabel ||
       meetingLocation !== defaultMeetingLocation
     );
-  }, [agenda, meetingDate, meetingLocation, meetingSubtitle, meetingTitle]);
+  }, [agenda, meetingDate, meetingLocation, meetingSubtitle, meetingTitle, parkedAgenda]);
+
+  const saveProject = useCallback(async () => {
+    if (projectBusy) {
+      return;
+    }
+    if (editingDurationItemId || editingTitleItemId || editingSessionStart || parkingDraft) {
+      setImportInfo("Bitte offene Text- oder Zeiteingaben zuerst abschließen.");
+      return;
+    }
+    if (!isTauriRuntime) {
+      setImportInfo("Projektdateien können nur in der Desktop-App gespeichert werden.");
+      return;
+    }
+
+    setProjectBusy(true);
+    try {
+      const selectedPath = await save({
+        title: "Sitzungsbuddy-Projekt speichern",
+        defaultPath: "sitzungsbuddy-projekt.sitzungsbuddy",
+        filters: [{ name: "Sitzungsbuddy-Projekt", extensions: ["sitzungsbuddy"] }],
+      });
+      if (!selectedPath) {
+        return;
+      }
+
+      const savedAtMs = Date.now();
+      const snapshot = captureSessionSnapshot(savedAtMs);
+      const projectSnapshot: PersistedSession = snapshot.onAir
+        ? {
+            ...snapshot,
+            isPaused: true,
+            pauseStartedAtMs: snapshot.isPaused ? snapshot.pauseStartedAtMs ?? savedAtMs : savedAtMs,
+          }
+        : snapshot;
+      const contents = buildProjectFile(projectSnapshot);
+      if (new TextEncoder().encode(contents).length > maxProjectFileBytes) {
+        throw new Error("Die Projektdatei ist zu groß (maximal 5 MB).");
+      }
+
+      const path = ensureProjectExtension(selectedPath);
+      await invoke("save_project_file", { path, contents });
+      setImportInfo(`Projekt gespeichert: ${path.split(/[\\/]/).pop()}`);
+    } catch (error) {
+      console.error("Project save failed", error);
+      setImportInfo(`Projekt konnte nicht gespeichert werden: ${String(error)}`);
+    } finally {
+      setProjectBusy(false);
+    }
+  }, [captureSessionSnapshot, editingDurationItemId, editingSessionStart, editingTitleItemId, isTauriRuntime, parkingDraft, projectBusy]);
+
+  const loadProject = useCallback(async () => {
+    if (projectBusy) {
+      return;
+    }
+    if (!isTauriRuntime) {
+      setImportInfo("Projektdateien können nur in der Desktop-App geladen werden.");
+      return;
+    }
+
+    setProjectBusy(true);
+    try {
+      const selectedPath = await open({
+        title: "Sitzungsbuddy-Projekt laden",
+        multiple: false,
+        directory: false,
+        filters: [{ name: "Sitzungsbuddy-Projekt", extensions: ["sitzungsbuddy"] }],
+      });
+      if (typeof selectedPath !== "string") {
+        return;
+      }
+
+      const contents = await invoke<string>("load_project_file", { path: selectedPath });
+      const snapshot = parseProjectFile(contents);
+      if (!snapshot) {
+        throw new Error("Ungültiges oder beschädigtes Projektformat.");
+      }
+      if ((hasSessionRuntimeData || hasCustomizedAgendaSetup || savedSessionCandidate !== null) &&
+        !window.confirm("Das geladene Projekt ersetzt den aktuellen Sitzungsstand einschließlich TOP-Parkplatz. Fortfahren?")) {
+        return;
+      }
+
+      applySessionSnapshot(snapshot);
+      setEditingDurationItemId(null);
+      setEditingTitleItemId(null);
+      setMoveSelection(null);
+      setDraggedItemId(null);
+      draggedItemIdRef.current = null;
+      dragOverTargetRef.current = null;
+      mouseDragActiveRef.current = false;
+      setDragOverTarget(null);
+      setAgendaContextMenu(null);
+      setParkingInfo("");
+      clearSavedSession();
+      setSavedSessionCandidate(null);
+      setImportInfo(`Projekt geladen: ${selectedPath.split(/[\\/]/).pop()}${snapshot.onAir ? " · Sitzung pausiert" : ""}`);
+    } catch (error) {
+      console.error("Project load failed", error);
+      setImportInfo(`Projekt konnte nicht geladen werden: ${String(error)}`);
+    } finally {
+      setProjectBusy(false);
+    }
+  }, [applySessionSnapshot, clearSavedSession, hasCustomizedAgendaSetup, hasSessionRuntimeData, isTauriRuntime, projectBusy, savedSessionCandidate]);
 
   const resetAgendaForImport = useCallback(() => {
     const resetTimestamp = Date.now();
 
     setAgenda(initialAgenda);
+    setParkedAgenda([]);
+    setIsParkingOpen(false);
+    setParkingDraft(null);
+    setParkingInfo("");
     setMeetingTitle(defaultMeetingTitle);
     setMeetingSubtitle(defaultMeetingSubtitle);
     setMeetingDate(defaultMeetingDateLabel);
@@ -1593,32 +1803,7 @@ function App() {
       }
 
       try {
-        const workbookSheets = await readXlsxFile(selectedFile);
-
-        if (workbookSheets.length === 0 || workbookSheets.length > maxImportSheetCount) {
-          throw new Error("Workbook hat ungültige Anzahl Tabellen.");
-        }
-
-        const firstSheet = workbookSheets[0];
-
-        if (!firstSheet || !Array.isArray(firstSheet.data)) {
-          throw new Error("Keine Tabelle in der Datei gefunden.");
-        }
-
-        const firstSheetData = firstSheet.data;
-
-        const rowCount = firstSheetData.length;
-        const colCount = firstSheetData.reduce((maxCols: number, row: Array<unknown>) => Math.max(maxCols, row.length), 0);
-        if (rowCount * colCount > maxImportCellCount) {
-          throw new Error("Tabelle ist zu groß.");
-        }
-
-        const importedAgenda = buildImportedAgenda(firstSheetData);
-        if (importedAgenda.length === 0) {
-          throw new Error(
-            "Keine TOPs gefunden. Erwartet werden TOP in A, Titel in B, Dauer in C und Tag in D (ab Zeile 6).",
-          );
-        }
+        const { firstSheetData, importedAgenda } = await readAgendaFromExcel(selectedFile);
 
         const importedTitle = sanitizeImportedText(readCellText(firstSheetData, "A1"), 80) || defaultMeetingTitle;
         const importedSubtitle = sanitizeImportedText(readCellText(firstSheetData, "A4"), 160) || defaultMeetingSubtitle;
@@ -2111,6 +2296,117 @@ function App() {
     setEditingTitleItemId((previous) => previous === itemId ? null : previous);
   }, [currentItemId]);
 
+  const parkFutureItem = useCallback((itemId: string) => {
+    const itemIndex = agenda.findIndex((item) => item.id === itemId);
+    const currentIndexInAgenda = currentItemId ? agenda.findIndex((item) => item.id === currentItemId) : -1;
+    const item = agenda[itemIndex];
+    setAgendaContextMenu(null);
+    if (!item || itemIndex <= currentIndexInAgenda || item.kind === "placeholder" || !movableStates.includes(item.state)) {
+      return;
+    }
+
+    setAgenda(normalizeOrder(agenda.filter((candidate) => candidate.id !== itemId)));
+    setParkedAgenda((previous) => normalizeOrder([...previous, item]));
+    setMoveSelection((previous) => previous?.itemIds.includes(itemId) ? null : previous);
+    setEditingDurationItemId((previous) => previous === itemId ? null : previous);
+    setEditingTitleItemId((previous) => previous === itemId ? null : previous);
+    setParkingInfo(`${formatAgendaItemLabel(item)} wurde geparkt.`);
+    setIsParkingOpen(true);
+  }, [agenda, currentItemId]);
+
+  const addParkingDraft = useCallback(() => {
+    setParkingDraft({ top: "", title: "", duration: "00:05:00" });
+    setParkingInfo("");
+  }, []);
+
+  const closeParking = useCallback(() => {
+    setIsParkingOpen(false);
+    setParkingDraft(null);
+    setParkingInfo("");
+  }, []);
+
+  const saveParkingDraft = useCallback(() => {
+    if (!parkingDraft) {
+      return;
+    }
+
+    const top = sanitizeImportedText(parkingDraft.top, 32);
+    const title = sanitizeImportedText(parkingDraft.title, 180);
+    const durationSec = parseDurationInput(parkingDraft.duration);
+    if (!title) {
+      setParkingInfo("Bitte einen Titel für den neuen TOP eingeben.");
+      return;
+    }
+    if (durationSec === null || durationSec <= 0 || durationSec > 12 * 60 * 60) {
+      setParkingInfo("Ungültige Dauer. Bitte z. B. 5 Minuten oder 00:05:00 eingeben (maximal 12 Stunden).");
+      return;
+    }
+
+    const newItem: AgendaItem = {
+      id: `parking-${crypto.randomUUID()}`,
+      kind: "topic",
+      day: agenda[agenda.length - 1]?.day || "Tag 1",
+      order: parkedAgenda.length + 1,
+      top,
+      title,
+      plannedDurationSec: durationSec,
+      state: "planned",
+      actualStartedAtMs: null,
+      actualEndedAtMs: null,
+      actualPausedMsTotal: 0,
+    };
+    setParkedAgenda((previous) => normalizeOrder([...previous, newItem]));
+    setParkingDraft(null);
+    setParkingInfo(`${formatAgendaItemLabel(newItem)} wurde dem Parkplatz hinzugefügt.`);
+  }, [agenda, parkedAgenda.length, parkingDraft]);
+
+  const handleParkingImport = useCallback(async (event: ChangeEvent<HTMLInputElement>) => {
+    const selectedFile = event.target.files?.[0];
+    if (!selectedFile) {
+      return;
+    }
+
+    try {
+      if (!selectedFile.name.toLowerCase().endsWith(".xlsx")) {
+        throw new Error("Bitte eine .xlsx-Datei auswählen.");
+      }
+      if (selectedFile.size > maxImportFileSizeBytes) {
+        throw new Error("Datei ist zu groß (maximal 5 MB).");
+      }
+
+      const { importedAgenda } = await readAgendaFromExcel(selectedFile);
+      const parkedImport = importedAgenda.map((item) => ({ ...item, id: `parking-${crypto.randomUUID()}` }));
+      setParkedAgenda((previous) => normalizeOrder([...previous, ...parkedImport]));
+      setParkingInfo(`${parkedImport.length} Positionen aus Excel auf den TOP-Parkplatz importiert.`);
+    } catch (error) {
+      console.error("Parking import failed", error);
+      setParkingInfo(`Parkplatz-Import fehlgeschlagen: ${error instanceof Error ? error.message : "Bitte Datei und Format prüfen."}`);
+    } finally {
+      event.target.value = "";
+    }
+  }, []);
+
+  const appendParkedItem = useCallback((itemId: string) => {
+    const item = parkedAgenda.find((candidate) => candidate.id === itemId);
+    if (!item) {
+      return;
+    }
+
+    const restoredItem: AgendaItem = {
+      ...item,
+      state: "planned",
+      actualStartedAtMs: null,
+      actualEndedAtMs: null,
+      actualPausedMsTotal: 0,
+    };
+    setAgenda((previous) => normalizeOrder([...previous.filter((candidate) => candidate.kind !== "placeholder"), restoredItem]));
+    setParkedAgenda(normalizeOrder(parkedAgenda.filter((candidate) => candidate.id !== itemId)));
+    setIsParkingOpen(false);
+    setParkingDraft(null);
+    setParkingInfo("");
+    setImportInfo(`${formatAgendaItemLabel(item)} wurde am Ende der Agenda eingefügt.`);
+  }, [parkedAgenda]);
+
   const toggleHold = useCallback(
     (index: number) => {
       setAgenda((previous) => {
@@ -2429,6 +2725,7 @@ function App() {
         isExternalView ||
         event.code !== "Space" ||
         agendaContextMenu !== null ||
+        isParkingOpen ||
         isSettingsOpen ||
         isStopConfirmOpen ||
         isHelpOpen ||
@@ -2454,7 +2751,22 @@ function App() {
 
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [advanceToNextItem, agendaContextMenu, isExternalView, isHelpOpen, isSettingsOpen, isStopConfirmOpen, rewindToPreviousItem, savedSessionCandidate]);
+  }, [advanceToNextItem, agendaContextMenu, isExternalView, isHelpOpen, isParkingOpen, isSettingsOpen, isStopConfirmOpen, rewindToPreviousItem, savedSessionCandidate]);
+
+  useEffect(() => {
+    if (!isParkingOpen) {
+      return;
+    }
+
+    const handleEscape = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        closeParking();
+      }
+    };
+
+    window.addEventListener("keydown", handleEscape);
+    return () => window.removeEventListener("keydown", handleEscape);
+  }, [closeParking, isParkingOpen]);
 
   useEffect(() => {
     if (!isSettingsOpen) {
@@ -2928,58 +3240,123 @@ function App() {
                 >
                   ⚙
                 </button>
-                <button
-                  type="button"
-                  className="iconButton exportButton"
-                  onClick={exportAsRunPdf}
-                  aria-label="AsRun Log als PDF exportieren"
-                  title="AsRun Log als PDF exportieren"
-                >
-                  <svg className="iconSvg" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
-                    <rect x="4" y="9" width="14" height="11" rx="2" />
-                    <path d="M13 4h7v7" />
-                    <path d="M20 4l-9 9" />
-                  </svg>
-                </button>
-                <button
-                  type="button"
-                  className="iconButton importButton"
-                  onClick={triggerAgendaImport}
-                  aria-label="Agenda aus Excel importieren"
-                  title="Agenda aus Excel importieren"
-                >
-                  <svg className="iconSvg" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
-                    <path d="M12 4v10" />
-                    <path d="M8 10l4 4 4-4" />
-                    <rect x="4" y="15" width="16" height="5" rx="1.6" />
-                  </svg>
-                </button>
+                <div className="projectActionRow">
+                  <button
+                    type="button"
+                    className="iconButton projectSaveButton"
+                    onClick={saveProject}
+                    disabled={projectBusy}
+                    aria-label="Projekt speichern"
+                    title="Projektstand als .sitzungsbuddy-Datei speichern"
+                  >
+                    <svg className="iconSvg" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+                      <path d="M4 3h13l3 3v15H4z" />
+                      <path d="M7 3v6h10V3M7 21v-9h10v9" />
+                    </svg>
+                  </button>
+                  <button
+                    type="button"
+                    className="iconButton projectLoadButton"
+                    onClick={loadProject}
+                    disabled={projectBusy}
+                    aria-label="Projekt laden"
+                    title="Gespeichertes .sitzungsbuddy-Projekt laden"
+                  >
+                    <svg className="iconSvg" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+                      <path d="M3 8V5h7l2 3h9v13H3z" />
+                      <path d="M3 11h18l-2 10H5z" />
+                      <path d="M12 12v6m-3-3 3 3 3-3" />
+                    </svg>
+                  </button>
+                  <button
+                    type="button"
+                    className="iconButton exportButton"
+                    onClick={exportAsRunPdf}
+                    aria-label="AsRun Log als PDF exportieren"
+                    title="AsRun Log als PDF exportieren"
+                  >
+                    <svg className="iconSvg" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+                      <rect x="4" y="9" width="14" height="11" rx="2" />
+                      <path d="M13 4h7v7" />
+                      <path d="M20 4l-9 9" />
+                    </svg>
+                  </button>
+                </div>
+                <div className="importActionRow">
+                  <button
+                    type="button"
+                    className="iconButton parkingHeaderButton"
+                    onClick={() => setIsParkingOpen(true)}
+                    aria-label="TOP-Parkplatz öffnen"
+                    title="TOP-Parkplatz öffnen und weitere Excel-Listen importieren"
+                  >
+                    <svg className="parkingSvg" viewBox="0 0 32 32" aria-hidden="true" focusable="false">
+                      <rect x="20" y="2" width="10" height="14" rx="2" />
+                      <path d="M23 13V5h3a2.5 2.5 0 0 1 0 5h-3" />
+                      <path d="M3 21l2-6h12l2 6v5H3zM5 21h14" />
+                      <circle cx="7" cy="26" r="1.3" />
+                      <circle cx="16" cy="26" r="1.3" />
+                    </svg>
+                  </button>
+                  <button
+                    type="button"
+                    className="iconButton importButton"
+                    onClick={triggerAgendaImport}
+                    aria-label="Agenda aus Excel importieren"
+                    title="Agenda aus Excel importieren"
+                  >
+                    <svg className="iconSvg" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+                      <path d="M12 4v10" />
+                      <path d="M8 10l4 4 4-4" />
+                      <rect x="4" y="15" width="16" height="5" rx="1.6" />
+                    </svg>
+                  </button>
+                </div>
               </div>
             </div>
             <p className="spaceHint">Leertaste = Nächster TOP · Strg+Leertaste = Zurück</p>
             {lanShareMessage ? <p className="lanShareMessage" role="status">{lanShareMessage}</p> : null}
-            {importInfo ? <p className="importHint">{importInfo}</p> : null}
+            {importInfo ? <p className="importHint" role="status">{importInfo}</p> : null}
           </aside> : null}
         </div>
       </header>
 
       {!isAudienceView ? (
-        <input
-          ref={importInputRef}
-          type="file"
-          accept=".xlsx"
-          className="hiddenFileInput"
-          onChange={handleAgendaImport}
-        />
+        <>
+          <input
+            ref={importInputRef}
+            type="file"
+            accept=".xlsx"
+            className="hiddenFileInput"
+            onChange={handleAgendaImport}
+          />
+          <input
+            ref={parkingImportInputRef}
+            type="file"
+            accept=".xlsx"
+            className="hiddenFileInput"
+            onChange={handleParkingImport}
+          />
+        </>
       ) : null}
 
       <section ref={agendaScrollAreaRef} className="agendaScrollArea" onContextMenu={(event) => event.preventDefault()}>
         <article className="agendaCard">
-          <h2>Agenda</h2>
+          <div className="agendaCardHeader">
+            <h2>Agenda</h2>
+            {!isAudienceView ? (
+              <button type="button" className="parkingOpenButton" onClick={() => setIsParkingOpen(true)}>
+                TOP-Parkplatz ({parkedAgenda.length})
+              </button>
+            ) : null}
+          </div>
           {!isAudienceView ? (
             <p className="hint">Zukünftige Punkte lassen sich per Drag & Drop oder im Bewegen-Modus (↕ + ↑/↓, Umschalt+Klick für Blöcke) umsortieren, auf Halt setzen und per Doppelklick Text/Zeit anpassen.</p>
           ) : null}
           <ul className={draggedItemId ? "agendaList draggingActive" : "agendaList"}>
+            {agenda.length === 0 ? (
+              <li className="parkingEmpty">Keine Position im Hauptablauf. TOPs können über den Parkplatz eingefügt werden.</li>
+            ) : null}
             {agenda.map((item, index) => {
               const isCurrent = item.id === currentItemId;
               const isNext = item.id === nextItemId;
@@ -3062,8 +3439,8 @@ function App() {
 
                     setAgendaContextMenu({
                       itemId: item.id,
-                      x: Math.max(8, Math.min(event.clientX, window.innerWidth - 208)),
-                      y: Math.max(8, Math.min(event.clientY, window.innerHeight - 64)),
+                      x: Math.max(8, Math.min(event.clientX, window.innerWidth - 240)),
+                      y: Math.max(8, Math.min(event.clientY, window.innerHeight - 112)),
                     });
                   }}
                   title={canDragItem ? "Zum Verschieben ziehen und zwischen den Zeilen loslassen" : undefined}
@@ -3230,9 +3607,88 @@ function App() {
           aria-label="Aktionen für Agenda-Position"
           style={{ left: agendaContextMenu.x, top: agendaContextMenu.y }}
         >
-          <button type="button" role="menuitem" onClick={() => deleteFutureItem(agendaContextMenu.itemId)} autoFocus>
+          <button type="button" role="menuitem" className="parkingMenuAction" onClick={() => parkFutureItem(agendaContextMenu.itemId)} autoFocus>
+            Auf TOP-Parkplatz verschieben
+          </button>
+          <button type="button" role="menuitem" onClick={() => deleteFutureItem(agendaContextMenu.itemId)}>
             Position löschen
           </button>
+        </div>
+      ) : null}
+
+      {isParkingOpen && !isAudienceView ? (
+        <div className="settingsOverlay" onClick={closeParking}>
+          <section
+            className="settingsModal parkingModal"
+            role="dialog"
+            aria-modal="true"
+            aria-label="TOP-Parkplatz"
+            onClick={(event) => event.stopPropagation()}
+          >
+            <div className="parkingHeader">
+              <div>
+                <h3>TOP-Parkplatz</h3>
+                <p>Zukünftige Positionen parken und bei Bedarf am Ende der Agenda einfügen.</p>
+              </div>
+              <button type="button" className="settingsButton ghost" onClick={closeParking} aria-label="TOP-Parkplatz schließen">
+                Schließen
+              </button>
+            </div>
+            <div className="parkingToolbar">
+              <button type="button" className="settingsButton" onClick={addParkingDraft} disabled={parkingDraft !== null}>
+                + Leere Zeile
+              </button>
+              <button type="button" className="settingsButton ghost" onClick={() => parkingImportInputRef.current?.click()}>
+                Excel importieren
+              </button>
+            </div>
+            {parkingInfo ? <p className="parkingInfo" role="status">{parkingInfo}</p> : null}
+            <ul className="parkingList">
+              {parkedAgenda.length === 0 && !parkingDraft ? <li className="parkingEmpty">Noch keine TOPs geparkt.</li> : null}
+              {parkingDraft ? (
+                <li className="parkingItem parkingDraftRow">
+                  <input
+                    className="settingsInput parkingTopInput"
+                    value={parkingDraft.top}
+                    onChange={(event) => setParkingDraft({ ...parkingDraft, top: event.currentTarget.value })}
+                    placeholder="TOP-Nr."
+                    maxLength={32}
+                    aria-label="TOP-Nummer (optional)"
+                  />
+                  <input
+                    className="settingsInput parkingTitleInput"
+                    value={parkingDraft.title}
+                    onChange={(event) => setParkingDraft({ ...parkingDraft, title: event.currentTarget.value })}
+                    placeholder="Titel des neuen TOP"
+                    maxLength={180}
+                    aria-label="Titel des neuen TOP"
+                    autoFocus
+                  />
+                  <input
+                    className="settingsInput parkingDurationInput"
+                    value={parkingDraft.duration}
+                    onChange={(event) => setParkingDraft({ ...parkingDraft, duration: event.currentTarget.value })}
+                    placeholder="00:05:00"
+                    aria-label="Geplante Dauer des neuen TOP"
+                  />
+                  <button type="button" className="settingsButton" onClick={saveParkingDraft}>Speichern</button>
+                  <button type="button" className="settingsButton ghost" onClick={() => setParkingDraft(null)}>Abbrechen</button>
+                </li>
+              ) : null}
+              {parkedAgenda.map((item) => (
+                <li key={item.id} className="parkingItem">
+                  <span className="parkingItemLabel">
+                    <span className="parkingKind">{item.kind === "break" ? "Pause" : item.kind === "heading" ? "Überschrift" : "TOP"}</span>
+                    <strong>{formatAgendaItemLabel(item)}</strong>
+                    {item.kind !== "heading" ? <span>{formatClock(item.plannedDurationSec)}</span> : null}
+                  </span>
+                  <button type="button" className="settingsButton" onClick={() => appendParkedItem(item.id)} aria-label={`${formatAgendaItemLabel(item)} am Ende der Agenda einfügen`}>
+                    Am Ende einfügen
+                  </button>
+                </li>
+              ))}
+            </ul>
+          </section>
         </div>
       ) : null}
 
@@ -3391,8 +3847,9 @@ function App() {
               <strong>Pause einfügen (⏸+)</strong> legt unter dem nächsten offenen Punkt eine zusätzliche Pausenzeile mit
               Standarddauer 05:00 an. <strong>Blanko-Zeile (□+)</strong> fügt darunter einen neutralen Eintrag (nicht gelb)
               mit 05:00 ein, den du frei umbenennen kannst. <strong>Zahnrad</strong> öffnet Einstellungen, Impressum und
-              Hilfe. <strong> Export</strong> erzeugt ein AsRun-Log als PDF (mit Dateidialog). <strong>Import</strong> lädt
-              eine Agenda aus Excel (.xlsx).
+              Hilfe. <strong>Export</strong> erzeugt ein AsRun-Log als PDF (mit Dateidialog). <strong>Import</strong> lädt
+              eine Agenda aus Excel (.xlsx). Der Knopf mit Auto und P öffnet den TOP-Parkplatz. Die Diskette speichert und
+              der Ordner lädt Projektdateien.
             </p>
 
             <h4 className="helpSectionTitle">4) Agenda-Liste</h4>
@@ -3400,10 +3857,21 @@ function App() {
               Der laufende TOP oder die laufende Pause ist rot markiert, der nächste Eintrag grün. Auf Halt gesetzte Zeilen
               sind hellgelb; Pausenzeilen ohne diese Zustände sind beige. Bereits gesendete normale TOPs werden ausgegraut.
               Zukünftige Einträge lassen sich umsortieren und über <strong>Halt</strong> temporär sperren.
-              Per Rechtsklick kannst du eine noch nicht gesendete Position löschen; gesendete Positionen bleiben erhalten.
+              Per Rechtsklick kannst du eine noch nicht gesendete Position löschen oder auf den TOP-Parkplatz verschieben;
+              gesendete und laufende Positionen bleiben erhalten.
               Pausenzeilen verhalten sich beim Triggern wie normale Agendaeinträge. Hellblaue
               Überschriften gliedern die Agenda, haben aber weder eine eigene Laufzeit noch eine Startuhrzeit. Ohne Import
               zeigt die Liste standardmäßig Hinweise zum Agenda-Import.
+            </p>
+            <p className="helpText">
+              <strong>TOP-Parkplatz:</strong> Der Rechtsklick-Befehl entfernt die ausgewählte zukünftige Position aus dem
+              Hauptablauf und öffnet den Parkplatz. Über den Knopf neben „Agenda“ kannst du den Parkplatz jederzeit erneut
+              öffnen. „+ Leere Zeile“ legt einen neuen TOP mit Nummer (optional), Titel und geplanter Dauer an;
+              „Excel importieren“ übernimmt zusätzliche Positionen in den Parkplatz, ohne die aktuelle Sitzung zu ersetzen.
+              Alternativ öffnet der Parkplatz-Knopf links neben dem grünen Import-Knopf den Parkplatz direkt, ohne eine Position zu
+              verschieben. Mit „Am Ende einfügen“ wandert eine geparkte Position zurück ans Ende der Hauptagenda; das Fenster schließt
+              sich danach. Geparkte Positionen zählen erst nach dem Einfügen wieder zur Zeitplanung und werden beim
+              Speichern des Sitzungsstands mitgesichert.
             </p>
 
             <h4 className="helpSectionTitle">5) Zeilen bewegen</h4>
@@ -3476,7 +3944,17 @@ function App() {
               und tatsächlicher Dauer.
             </p>
 
-            <h4 className="helpSectionTitle">10) Sitzung speichern und fortführen</h4>
+            <h4 className="helpSectionTitle">10) Projekt speichern und laden</h4>
+            <p className="helpText">
+              Mit dem <strong>Disketten-Knopf</strong> speicherst du den gesamten Projektstand in einer
+              <strong> .sitzungsbuddy</strong>-Datei: Agenda, erledigte und offene TOPs, Plan- und Ist-Zeiten,
+              laufende Sitzung, Sitzungstitel und TOP-Parkplatz. Der <strong>Ordner-Knopf</strong> lädt eine solche Datei
+              wieder; vor dem Ersetzen eines vorhandenen Stands fragt die App nach. War die Sitzung beim Speichern OnAir,
+              wird sie nach dem Laden zunächst pausiert. Mit dem Play-Knopf setzt du sie fort; die Zeit zwischen Speichern
+              und Fortsetzen wird nicht mitgezählt. Projektdateien sind lesbare JSON-Dateien und nicht verschlüsselt.
+            </p>
+
+            <h4 className="helpSectionTitle">11) Sitzung speichern und fortführen</h4>
             <p className="helpText">
               Wenn du beim Beenden über <strong>OnAir</strong> „Ja + Speichern“ wählst, wird der aktuelle Stand lokal
               gesichert. Beim nächsten Start fragt die App automatisch, ob der letzte Stand fortgeführt werden soll.
