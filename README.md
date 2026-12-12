@@ -10,7 +10,7 @@ Desktop-App zur Live-Begleitung komplexer, mehrtägiger Sitzungen auf macOS und 
 - Zukünftige Zeilen verschieben, als Block auswählen, auf Halt setzen oder bearbeiten
 - Zukünftige TOPs per Rechtsklick parken, zusätzliche Excel-Listen in den TOP-Parkplatz laden und Positionen ans Agenda-Ende zurückholen
 - Reduzierte Beameransicht auf einem externen Monitor anzeigen
-- Schreibgeschützte LAN-Browseransicht mit kopierbarem Zugangslink bereitstellen
+- Schreibgeschützte Browseransicht über einen temporären Cloudflare Quick Tunnel bereitstellen
 - Sitzungsstand lokal sichern und ein AsRun-Log als PDF exportieren
 - Vollständigen Projektstand inklusive TOP-Parkplatz als `.sitzungsbuddy`-Datei speichern und laden
 
@@ -45,11 +45,13 @@ Hinweis: `tauri dev` räumt Port `1420` automatisch frei.
 
 Über die Diskette im Kopfbereich wird der vollständige Sitzungsstand als `.sitzungsbuddy`-Datei gespeichert; der Ordner-Knopf lädt ihn wieder. Dazu gehören Agenda, TOP-Parkplatz, Plan- und Ist-Zeiten, getriggerte Positionen sowie Sitzungstitel und -daten. Eine beim Speichern laufende Sitzung wird nach dem Laden zunächst pausiert, damit die Zeit zwischen Speichern und Fortsetzen nicht mitgezählt wird. Projektdateien sind lesbares JSON und nicht verschlüsselt.
 
-## LAN-Ansicht
+## Streaming-Browseransicht
 
-In der Desktop-App startet **LAN starten** einen lokalen, schreibgeschützten Webdienst. **Link kopieren** legt den für diese Freigabe erzeugten Zugangslink in die Zwischenablage. Teilnehmende können ihn im Browser öffnen, sofern ihre Geräte die private IPv4-Adresse des Sitzungsrechners erreichen. Die App wählt einen freien Port; eine Firewall-Freigabe oder IT-Genehmigung kann erforderlich sein. WLAN-Client-Isolierung oder getrennte Netzwerkbereiche verhindern den Zugriff, ohne die lokale Sitzung zu beeinträchtigen.
+**Voraussetzung:** `cloudflared` muss als eigenständiges Programm auf dem Sitzungsrechner installiert sein; es ist nicht Teil der App. Auf macOS etwa mit `brew install cloudflared`, auf Windows mit `winget install Cloudflare.cloudflared`. Ein Docker-Container wird nicht benötigt.
 
-Der Link enthält einen zufälligen Zugangsschlüssel und wird beim Beenden der Freigabe ungültig. Die Verbindung nutzt lokales **HTTP ohne Verschlüsselung**; Link und Sitzungsdaten daher nur in dafür freigegebenen Netzen teilen. Die LAN-Ansicht überträgt keine Operator-Bedienelemente und bietet keine Schreibfunktion.
+**Streaming starten** öffnet zunächst den lokalen, schreibgeschützten Dienst auf einer privaten IPv4-Adresse und einem freien Port. Sitzungsbuddy startet danach `cloudflared` direkt auf dem Rechner und wartet auf einen erreichbaren Quick Tunnel. **Link kopieren** legt die generierte `https://…trycloudflare.com/<geheimer-pfad>/`-Adresse in die Zwischenablage. Die Ansicht enthält keine Operator-Bedienelemente. **Streaming beenden** stoppt den Tunnel und den lokalen Dienst; bei einem unerwarteten Prozessende wird der Link als ungültig angezeigt. OnAir und lokale Beameransicht funktionieren auch bei einem Tunnel-Fehler weiter.
+
+Der Link ist ein Zugangsschlüssel, keine Anmeldung. Die Adresse ist grundsätzlich öffentlich erreichbar; Cloudflare verarbeitet den Datenverkehr. Zwischen `cloudflared` und dem lokalen Dienst läuft HTTP. Das Firmennetz muss ausgehende Cloudflare-Verbindungen zulassen und die Browser der Teilnehmenden müssen `trycloudflare.com` erreichen können. Für vertrauliche Sitzungsdaten ist vor der Nutzung die Freigabe der IT erforderlich.
 
 ## Aufbau
 

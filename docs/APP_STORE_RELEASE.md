@@ -15,6 +15,8 @@ Der App-Store-Build ist eine eigene Variante der macOS-App. Die normale `.dmg`-V
 
 Die Sandbox benötigt außerdem `com.apple.security.network.client`: Ohne diese Berechtigung startet der WebKit-Inhaltsprozess nicht und die App zeigt nur ein graues Fenster.
 
+Die Streaming-Funktion startet ein separat installiertes `cloudflared`. Ihre Verfügbarkeit in einem sandboxierten TestFlight- oder Mac-App-Store-Build ist vor einer Veröffentlichung gesondert zu prüfen; das externe Programm ist nicht im App-Paket enthalten.
+
 ```sh
 APPLE_SIGNING_IDENTITY='Apple Distribution: <Name> (<Team-ID>)' \
   npm run tauri build -- --bundles app --target universal-apple-darwin \

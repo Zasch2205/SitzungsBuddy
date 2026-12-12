@@ -641,9 +641,11 @@ function App() {
   const [draggedItemId, setDraggedItemId] = useState<string | null>(null);
   const [dragOverTarget, setDragOverTarget] = useState<{ itemId: string; position: DropPosition } | null>(null);
   const [agendaContextMenu, setAgendaContextMenu] = useState<AgendaContextMenu | null>(null);
-  const [lanShareUrl, setLanShareUrl] = useState<string | null>(null);
-  const [lanShareBusy, setLanShareBusy] = useState(false);
-  const [lanShareMessage, setLanShareMessage] = useState("");
+  const [streamShareUrl, setStreamShareUrl] = useState<string | null>(null);
+  const [streamShareBusy, setStreamShareBusy] = useState(false);
+  const [streamShareMessage, setStreamShareMessage] = useState("");
+  const [streamShareError, setStreamShareError] = useState("");
+  const [isStreamConfirmOpen, setIsStreamConfirmOpen] = useState(false);
 
   const hasRealAgendaItems = useMemo(
     () => agenda.some(isPlayableAgendaItem),
@@ -2726,6 +2728,7 @@ function App() {
         event.code !== "Space" ||
         agendaContextMenu !== null ||
         isParkingOpen ||
+        isStreamConfirmOpen ||
         isSettingsOpen ||
         isStopConfirmOpen ||
         isHelpOpen ||
@@ -2751,7 +2754,22 @@ function App() {
 
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [advanceToNextItem, agendaContextMenu, isExternalView, isHelpOpen, isParkingOpen, isSettingsOpen, isStopConfirmOpen, rewindToPreviousItem, savedSessionCandidate]);
+  }, [advanceToNextItem, agendaContextMenu, isExternalView, isHelpOpen, isParkingOpen, isSettingsOpen, isStopConfirmOpen, isStreamConfirmOpen, rewindToPreviousItem, savedSessionCandidate]);
+
+  useEffect(() => {
+    if (!isStreamConfirmOpen) {
+      return;
+    }
+
+    const handleEscape = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setIsStreamConfirmOpen(false);
+      }
+    };
+
+    window.addEventListener("keydown", handleEscape);
+    return () => window.removeEventListener("keydown", handleEscape);
+  }, [isStreamConfirmOpen]);
 
   useEffect(() => {
     if (!isParkingOpen) {
@@ -2897,7 +2915,7 @@ function App() {
   const lanClockSecond = Math.floor(nowMs / 1000);
 
   const lanSnapshot = useMemo<LanViewSnapshot | null>(() => {
-    if (!lanShareUrl || isExternalView || !isTauriRuntime) {
+    if (!streamShareUrl || isExternalView || !isTauriRuntime) {
       return null;
     }
 
@@ -2946,7 +2964,7 @@ function App() {
     isPaused,
     isTauriRuntime,
     lanClockSecond,
-    lanShareUrl,
+    streamShareUrl,
     meetingDate,
     meetingLocation,
     meetingSubtitle,
@@ -2969,7 +2987,7 @@ function App() {
     let active = true;
     void invoke("update_lan_view", { snapshot: lanSnapshot }).catch((error) => {
       if (active) {
-        setLanShareMessage(`LAN-Ansicht konnte nicht aktualisiert werden: ${String(error)}`);
+        setStreamShareMessage(`Browseransicht konnte nicht aktualisiert werden: ${String(error)}`);
       }
     });
 
@@ -2978,39 +2996,86 @@ function App() {
     };
   }, [lanSnapshot]);
 
-  const toggleLanShare = async () => {
-    if (lanShareBusy || !isTauriRuntime || isExternalView) {
+  useEffect(() => {
+    if (!streamShareUrl || !isTauriRuntime || isExternalView) {
       return;
     }
 
-    setLanShareBusy(true);
-    try {
-      if (lanShareUrl) {
-        await invoke("stop_lan_view");
-        setLanShareUrl(null);
-        setLanShareMessage("LAN-Freigabe beendet. Der bisherige Link ist ungültig.");
-      } else {
-        const url = await invoke<string>("start_lan_view");
-        setLanShareUrl(url);
-        setLanShareMessage("LAN-Ansicht aktiv. Erreichbarkeit hängt vom Firmennetz ab.");
+    let active = true;
+    const checkStatus = async () => {
+      try {
+        const url = await invoke<string | null>("stream_view_status");
+        if (active && !url) {
+          setStreamShareUrl(null);
+          setStreamShareMessage("Streaming-Verbindung beendet. Bitte erneut starten.");
+        }
+      } catch (error) {
+        if (active) {
+          console.warn("Streaming-Status konnte nicht geprüft werden.", error);
+        }
       }
+    };
+    const timer = window.setInterval(() => void checkStatus(), 5000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [isExternalView, isTauriRuntime, streamShareUrl]);
+
+  const startStreamShare = async () => {
+    if (streamShareBusy || !isTauriRuntime || isExternalView) {
+      return;
+    }
+
+    setIsStreamConfirmOpen(false);
+    setStreamShareError("");
+    setStreamShareBusy(true);
+    try {
+      setStreamShareMessage("Streaming wird gestartet …");
+      const url = await invoke<string>("start_stream_view");
+      setStreamShareUrl(url);
+      setStreamShareMessage("Streaming aktiv. Link nur an Berechtigte weitergeben.");
     } catch (error) {
-      setLanShareMessage(`LAN-Freigabe fehlgeschlagen: ${String(error)}`);
+      console.error("Streaming failed", error);
+      setStreamShareMessage("Streaming konnte nicht gestartet werden.");
+      setStreamShareError(String(error));
     } finally {
-      setLanShareBusy(false);
+      setStreamShareBusy(false);
     }
   };
 
-  const copyLanLink = async () => {
-    if (!lanShareUrl) {
+  const toggleStreamShare = async () => {
+    if (streamShareBusy || !isTauriRuntime || isExternalView) {
+      return;
+    }
+
+    if (!streamShareUrl) {
+      setIsStreamConfirmOpen(true);
+      return;
+    }
+
+    setStreamShareBusy(true);
+    try {
+      await invoke("stop_lan_view");
+      setStreamShareUrl(null);
+      setStreamShareMessage("Streaming beendet. Der bisherige Link ist ungültig.");
+    } catch (error) {
+      setStreamShareError(String(error));
+    } finally {
+      setStreamShareBusy(false);
+    }
+  };
+
+  const copyStreamLink = async () => {
+    if (!streamShareUrl) {
       return;
     }
 
     try {
-      await invoke("copy_lan_view_link");
-      setLanShareMessage("LAN-Link kopiert. Nur an berechtigte Teilnehmende weitergeben.");
+      await invoke("copy_stream_view_link");
+      setStreamShareMessage("Streaming-Link kopiert. Nur an Berechtigte weitergeben.");
     } catch (error) {
-      setLanShareMessage(String(error));
+      setStreamShareMessage(`Link konnte nicht kopiert werden: ${String(error)}`);
     }
   };
 
@@ -3035,24 +3100,24 @@ function App() {
 
           <div className="sessionControlGroup">
             {!isAudienceView ? (
-              <div className="lanShareControls" role="group" aria-label="LAN-Browseransicht">
+              <div className="streamShareControls" role="group" aria-label="Streaming-Browseransicht">
                 <button
                   type="button"
-                  className={lanShareUrl ? "lanShareButton active" : "lanShareButton"}
-                  onClick={toggleLanShare}
-                  disabled={!isTauriRuntime || lanShareBusy}
-                  aria-pressed={lanShareUrl !== null}
-                  aria-label={lanShareUrl ? "LAN-Ansicht beenden" : "LAN-Ansicht starten"}
-                  title={lanShareUrl ? "LAN-Ansicht beenden" : "Schreibgeschützte LAN-Ansicht aktivieren"}
+                  className={streamShareUrl ? "streamShareButton active" : "streamShareButton"}
+                  onClick={toggleStreamShare}
+                  disabled={!isTauriRuntime || streamShareBusy}
+                  aria-pressed={streamShareUrl !== null}
+                  aria-label={streamShareUrl ? "Streaming beenden" : "Streaming starten"}
+                  title={streamShareUrl ? "Cloudflare-Streaming beenden" : "Schreibgeschützte Browseransicht über Cloudflare starten"}
                 >
-                  {lanShareUrl ? "LAN beenden" : "LAN starten"}
+                  {streamShareUrl ? "Streaming beenden" : "Streaming starten"}
                 </button>
                 <button
                   type="button"
-                  className="lanShareButton copy"
-                  onClick={copyLanLink}
-                  disabled={!lanShareUrl || lanShareBusy}
-                  title="LAN-Link in die Zwischenablage kopieren"
+                  className="streamShareButton copy"
+                  onClick={copyStreamLink}
+                  disabled={!streamShareUrl || streamShareBusy}
+                  title="Öffentlichen Streaming-Link in die Zwischenablage kopieren"
                 >
                   Link kopieren
                 </button>
@@ -3315,10 +3380,16 @@ function App() {
               </div>
             </div>
             <p className="spaceHint">Leertaste = Nächster TOP · Strg+Leertaste = Zurück</p>
-            {lanShareMessage ? <p className="lanShareMessage" role="status">{lanShareMessage}</p> : null}
+            {streamShareMessage ? <p className="streamShareMessage" role="status">{streamShareMessage}</p> : null}
             {importInfo ? <p className="importHint" role="status">{importInfo}</p> : null}
           </aside> : null}
         </div>
+        {streamShareError ? (
+          <div className="streamErrorNotice" role="alert">
+            <span>{streamShareError}</span>
+            <button type="button" onClick={() => setStreamShareError("")}>Schließen</button>
+          </div>
+        ) : null}
       </header>
 
       {!isAudienceView ? (
@@ -3692,6 +3763,29 @@ function App() {
         </div>
       ) : null}
 
+      {isStreamConfirmOpen ? (
+        <div className="settingsOverlay" onClick={() => setIsStreamConfirmOpen(false)}>
+          <section
+            className="settingsModal"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Öffentliches Streaming bestätigen"
+            onClick={(event) => event.stopPropagation()}
+          >
+            <h3>Streaming starten?</h3>
+            <p className="stopConfirmText">
+              Die schreibgeschützte Beameransicht wird über einen öffentlichen Cloudflare-Link erreichbar. Alle mit dem
+              vollständigen Link können sie ohne Anmeldung sehen. Bitte nur mit Freigabe der IT und für geeignete
+              Sitzungsdaten starten.
+            </p>
+            <div className="settingsActions">
+              <button type="button" className="settingsButton ghost" onClick={() => setIsStreamConfirmOpen(false)}>Abbrechen</button>
+              <button type="button" className="settingsButton" onClick={startStreamShare}>Streaming starten</button>
+            </div>
+          </section>
+        </div>
+      ) : null}
+
       {isSettingsOpen ? (
         <div className="settingsOverlay" onClick={closeSettings}>
           <section
@@ -3824,13 +3918,18 @@ function App() {
               Die Beamer-Ansicht zeigt den geänderten Sitzungsanfang ebenfalls an, lässt ihn aber nicht bearbeiten.
             </p>
             <p className="helpText">
-              Mit <strong>LAN starten</strong> im Kopfbereich aktivierst du eine zusätzliche, schreibgeschützte Browseransicht.
-              <strong> Link kopieren</strong> kopiert den Zugangslink für berechtigte Personen im selben Netzwerk. Die
-              Browseransicht aktualisiert sich automatisch und hat keine Steuerknöpfe. Mit <strong>LAN beenden</strong>
-              schließt du die Freigabe; der alte Link funktioniert danach nicht mehr. Eine Firmen-Firewall oder getrennte
-              WLAN-Bereiche können den Zugriff verhindern, ohne die Sitzung in Sitzungsbuddy zu stören. Der Link ist ein
-              Zugangsschlüssel; die lokale HTTP-Verbindung ist nicht verschlüsselt. Vertrauliche Agenden nur nach Freigabe
-              durch eure IT teilen.
+              Mit <strong>Streaming starten</strong> aktivierst du eine zusätzliche, schreibgeschützte Browseransicht über
+              einen temporären Cloudflare Quick Tunnel. Das Programm <strong>cloudflared</strong> muss dafür separat auf
+              dem Sitzungsrechner installiert sein (macOS: <code>brew install cloudflared</code>; Windows:
+              <code> winget install Cloudflare.cloudflared</code>). Docker ist nicht nötig. Sitzungsbuddy startet einen
+              lokalen Dienst auf einer privaten IP mit zufälligem Port und verbindet ihn ausgehend mit Cloudflare.
+              <strong> Link kopieren</strong> kopiert die öffentliche HTTPS-Adresse einschließlich des geheimen Pfads.
+              Die Ansicht aktualisiert sich automatisch und enthält keine Operator-Knöpfe. Mit
+              <strong> Streaming beenden</strong> werden Tunnel und lokaler Dienst geschlossen; der Link ist danach
+              ungültig. Zwischen den Geräten ist keine direkte IP-Verbindung nötig, beide Seiten müssen Cloudflare aber
+              erreichen können. Die URL ist öffentlich erreichbar für alle, die den Link kennen; sie ist nicht durch eine
+              zusätzliche Anmeldung geschützt. Cloudflare kann die übertragenen Daten verarbeiten. Vertrauliche Agenden
+              nur nach ausdrücklicher Freigabe durch eure IT streamen.
             </p>
 
             <h4 className="helpSectionTitle">2) Session-Steuerung</h4>

@@ -130,13 +130,13 @@ p {
   gap: 0.45rem;
 }
 
-.lanShareControls {
+.streamShareControls {
   display: flex;
   flex-direction: column;
   gap: 0.45rem;
 }
 
-.lanShareButton {
+.streamShareButton {
   min-width: 7.1rem;
   min-height: 3rem;
   padding: 0.3rem 0.55rem;
@@ -150,31 +150,56 @@ p {
   cursor: pointer;
 }
 
-.lanShareButton.active {
+.streamShareButton.active {
   background: #1e6b3f;
   color: #fff;
 }
 
-.lanShareButton.copy {
+.streamShareButton.copy {
   background: #dcebf8;
 }
 
-.lanShareButton:disabled {
+.streamShareButton:disabled {
   opacity: 0.5;
   cursor: not-allowed;
 }
 
-.lanShareButton:focus-visible {
+.streamShareButton:focus-visible {
   outline: 3px solid #0f4d84;
   outline-offset: 2px;
 }
 
-.lanShareMessage {
+.streamShareMessage {
   max-width: 13rem;
   font-size: 0.72rem;
   line-height: 1.2;
   color: #1b334d;
   text-align: right;
+}
+
+.streamErrorNotice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  margin-top: 0.45rem;
+  padding: 0.4rem 0.6rem;
+  border: 2px solid #a5122b;
+  border-radius: 0.55rem;
+  background: #fff0f2;
+  color: #741426;
+  font-size: 0.85rem;
+  font-weight: 700;
+}
+
+.streamErrorNotice button {
+  border: 1px solid currentColor;
+  border-radius: 0.4rem;
+  padding: 0.25rem 0.5rem;
+  background: #fff;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
 }
 
 .windowControls {
