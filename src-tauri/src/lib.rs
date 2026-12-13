@@ -183,7 +183,8 @@ pub fn run() {
             lan_view::copy_lan_view_link,
             lan_view::start_stream_view,
             lan_view::stream_view_status,
-            lan_view::copy_stream_view_link
+            lan_view::copy_stream_view_link,
+            lan_view::copy_stream_view_code
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");

@@ -16,10 +16,30 @@ const fields = {
   agendaList: document.getElementById("agendaList"),
   agendaScroll: document.getElementById("agendaScroll"),
   connectionStatus: document.getElementById("connectionStatus"),
+  accessPanel: document.getElementById("accessPanel"),
+  accessForm: document.getElementById("accessForm"),
+  accessCode: document.getElementById("accessCode"),
+  accessMessage: document.getElementById("accessMessage"),
 };
 
 let loading = false;
 let lastLiveRowIndex = -1;
+let needsAccessCode = false;
+let viewerCode = "";
+
+fields.accessForm.addEventListener("submit", (event) => {
+  event.preventDefault();
+  const code = fields.accessCode.value.toUpperCase().replace(/[\s-]/g, "");
+  if (!/^[A-HJ-NP-Z2-9]{10}$/.test(code)) {
+    fields.accessMessage.textContent = "Bitte den zehnstelligen Code eingeben.";
+    return;
+  }
+  viewerCode = code;
+  needsAccessCode = false;
+  fields.accessMessage.textContent = "";
+  fields.accessCode.value = "";
+  void refresh();
+});
 
 function setText(field, value) {
   fields[field].textContent = typeof value === "string" ? value : "";
@@ -116,11 +136,24 @@ function render(state) {
 }
 
 async function refresh() {
-  if (loading) return;
+  if (loading || (needsAccessCode && !viewerCode)) return;
   loading = true;
 
   try {
-    const response = await fetch(new URL("state", window.location.href), { cache: "no-store" });
+    const response = await fetch(new URL("state", window.location.href), {
+      cache: "no-store",
+      headers: viewerCode ? { "X-Sitzungsbuddy-Code": viewerCode } : {},
+    });
+    if (response.status === 401) {
+      const incorrectCode = viewerCode !== "";
+      viewerCode = "";
+      needsAccessCode = true;
+      fields.accessMessage.textContent = incorrectCode ? "Der Zugangscode ist ungültig." : "";
+      fields.accessPanel.hidden = false;
+      fields.connectionStatus.hidden = true;
+      fields.accessCode.focus();
+      return;
+    }
     if (!response.ok) throw new Error("Sitzungsdaten nicht erreichbar");
     const state = await response.json();
     if (!Array.isArray(state.rows)) {
@@ -130,6 +163,8 @@ async function refresh() {
       return;
     }
     render(state);
+    needsAccessCode = false;
+    fields.accessPanel.hidden = true;
     fields.connectionStatus.classList.remove("waiting");
     fields.connectionStatus.hidden = true;
   } catch {

@@ -65,6 +65,16 @@
         <ul id="agendaList" class="agendaList"></ul>
       </section>
     </main>
+    <div id="accessPanel" class="accessOverlay" hidden>
+      <form id="accessForm" class="accessCard">
+        <h2>Zugangscode eingeben</h2>
+        <p>Die Sitzungsleitung teilt den Code getrennt vom Link mit.</p>
+        <label for="accessCode">Zugangscode</label>
+        <input id="accessCode" type="password" autocomplete="off" spellcheck="false" maxlength="16" required />
+        <button type="submit">Ansicht öffnen</button>
+        <p id="accessMessage" role="alert"></p>
+      </form>
+    </div>
     <div id="connectionStatus" class="connectionStatus" role="status">Verbindung wird aufgebaut …</div>
   </body>
 </html>

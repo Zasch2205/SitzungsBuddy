@@ -46,6 +46,7 @@ type DropPosition = "before" | "after";
 type AgendaContextMenu = { itemId: string; x: number; y: number };
 type MoveSelection = { anchorId: string; itemIds: string[] };
 type ParkingDraft = { top: string; title: string; duration: string };
+type StreamAccess = { url: string; accessCode: string };
 type LanViewRow = {
   kind: AgendaKind;
   state: AgendaState;
@@ -642,6 +643,7 @@ function App() {
   const [dragOverTarget, setDragOverTarget] = useState<{ itemId: string; position: DropPosition } | null>(null);
   const [agendaContextMenu, setAgendaContextMenu] = useState<AgendaContextMenu | null>(null);
   const [streamShareUrl, setStreamShareUrl] = useState<string | null>(null);
+  const [streamShareCode, setStreamShareCode] = useState<string | null>(null);
   const [streamShareBusy, setStreamShareBusy] = useState(false);
   const [streamShareMessage, setStreamShareMessage] = useState("");
   const [streamShareError, setStreamShareError] = useState("");
@@ -2997,6 +2999,24 @@ function App() {
   }, [lanSnapshot]);
 
   useEffect(() => {
+    if (!isTauriRuntime || isExternalView) {
+      return;
+    }
+
+    let active = true;
+    void invoke<StreamAccess | null>("stream_view_status").then((access) => {
+      if (active && access) {
+        setStreamShareUrl(access.url);
+        setStreamShareCode(access.accessCode);
+      }
+    }).catch((error) => {
+      console.warn("Streaming-Status konnte beim Start nicht geprüft werden.", error);
+    });
+
+    return () => { active = false; };
+  }, [isExternalView, isTauriRuntime]);
+
+  useEffect(() => {
     if (!streamShareUrl || !isTauriRuntime || isExternalView) {
       return;
     }
@@ -3004,10 +3024,16 @@ function App() {
     let active = true;
     const checkStatus = async () => {
       try {
-        const url = await invoke<string | null>("stream_view_status");
-        if (active && !url) {
-          setStreamShareUrl(null);
-          setStreamShareMessage("Streaming-Verbindung beendet. Bitte erneut starten.");
+        const access = await invoke<StreamAccess | null>("stream_view_status");
+        if (active) {
+          if (access) {
+            setStreamShareUrl(access.url);
+            setStreamShareCode(access.accessCode);
+          } else {
+            setStreamShareUrl(null);
+            setStreamShareCode(null);
+            setStreamShareMessage("Streaming-Verbindung beendet. Bitte erneut starten.");
+          }
         }
       } catch (error) {
         if (active) {
@@ -3032,9 +3058,10 @@ function App() {
     setStreamShareBusy(true);
     try {
       setStreamShareMessage("Streaming wird gestartet …");
-      const url = await invoke<string>("start_stream_view");
-      setStreamShareUrl(url);
-      setStreamShareMessage("Streaming aktiv. Link nur an Berechtigte weitergeben.");
+      const access = await invoke<StreamAccess>("start_stream_view");
+      setStreamShareUrl(access.url);
+      setStreamShareCode(access.accessCode);
+      setStreamShareMessage("Streaming aktiv. Link und Code getrennt an Berechtigte weitergeben.");
     } catch (error) {
       console.error("Streaming failed", error);
       setStreamShareMessage("Streaming konnte nicht gestartet werden.");
@@ -3058,6 +3085,7 @@ function App() {
     try {
       await invoke("stop_lan_view");
       setStreamShareUrl(null);
+      setStreamShareCode(null);
       setStreamShareMessage("Streaming beendet. Der bisherige Link ist ungültig.");
     } catch (error) {
       setStreamShareError(String(error));
@@ -3076,6 +3104,19 @@ function App() {
       setStreamShareMessage("Streaming-Link kopiert. Nur an Berechtigte weitergeben.");
     } catch (error) {
       setStreamShareMessage(`Link konnte nicht kopiert werden: ${String(error)}`);
+    }
+  };
+
+  const copyStreamCode = async () => {
+    if (!streamShareCode) {
+      return;
+    }
+
+    try {
+      await invoke("copy_stream_view_code");
+      setStreamShareMessage("Zugangscode kopiert. Bitte getrennt vom Link weitergeben.");
+    } catch (error) {
+      setStreamShareMessage(`Zugangscode konnte nicht kopiert werden: ${String(error)}`);
     }
   };
 
@@ -3103,7 +3144,7 @@ function App() {
               <div className="streamShareControls" role="group" aria-label="Streaming-Browseransicht">
                 <button
                   type="button"
-                  className={streamShareUrl ? "streamShareButton active" : "streamShareButton"}
+                  className={streamShareUrl ? "streamShareButton primary active" : "streamShareButton primary"}
                   onClick={toggleStreamShare}
                   disabled={!isTauriRuntime || streamShareBusy}
                   aria-pressed={streamShareUrl !== null}
@@ -3120,6 +3161,15 @@ function App() {
                   title="Öffentlichen Streaming-Link in die Zwischenablage kopieren"
                 >
                   Link kopieren
+                </button>
+                <button
+                  type="button"
+                  className="streamShareButton copy"
+                  onClick={copyStreamCode}
+                  disabled={!streamShareCode || streamShareBusy}
+                  title="Zugangscode kopieren und getrennt vom Link weitergeben"
+                >
+                  Zugangscode kopieren
                 </button>
               </div>
             ) : null}
@@ -3298,6 +3348,19 @@ function App() {
               <div className="actionMainButtons">
                 <button
                   type="button"
+                  className="iconButton projectSaveButton"
+                  onClick={saveProject}
+                  disabled={projectBusy}
+                  aria-label="Projekt speichern"
+                  title="Projektstand als .sitzungsbuddy-Datei speichern"
+                >
+                  <svg className="iconSvg" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+                    <path d="M4 3h13l3 3v15H4z" />
+                    <path d="M7 3v6h10V3M7 21v-9h10v9" />
+                  </svg>
+                </button>
+                <button
+                  type="button"
                   className="iconButton settingsIconButton"
                   aria-label="Einstellungen"
                   title="Einstellungen"
@@ -3305,78 +3368,61 @@ function App() {
                 >
                   ⚙
                 </button>
-                <div className="projectActionRow">
-                  <button
-                    type="button"
-                    className="iconButton projectSaveButton"
-                    onClick={saveProject}
-                    disabled={projectBusy}
-                    aria-label="Projekt speichern"
-                    title="Projektstand als .sitzungsbuddy-Datei speichern"
-                  >
-                    <svg className="iconSvg" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
-                      <path d="M4 3h13l3 3v15H4z" />
-                      <path d="M7 3v6h10V3M7 21v-9h10v9" />
-                    </svg>
-                  </button>
-                  <button
-                    type="button"
-                    className="iconButton projectLoadButton"
-                    onClick={loadProject}
-                    disabled={projectBusy}
-                    aria-label="Projekt laden"
-                    title="Gespeichertes .sitzungsbuddy-Projekt laden"
-                  >
-                    <svg className="iconSvg" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
-                      <path d="M3 8V5h7l2 3h9v13H3z" />
-                      <path d="M3 11h18l-2 10H5z" />
-                      <path d="M12 12v6m-3-3 3 3 3-3" />
-                    </svg>
-                  </button>
-                  <button
-                    type="button"
-                    className="iconButton exportButton"
-                    onClick={exportAsRunPdf}
-                    aria-label="AsRun Log als PDF exportieren"
-                    title="AsRun Log als PDF exportieren"
-                  >
-                    <svg className="iconSvg" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
-                      <rect x="4" y="9" width="14" height="11" rx="2" />
-                      <path d="M13 4h7v7" />
-                      <path d="M20 4l-9 9" />
-                    </svg>
-                  </button>
-                </div>
-                <div className="importActionRow">
-                  <button
-                    type="button"
-                    className="iconButton parkingHeaderButton"
-                    onClick={() => setIsParkingOpen(true)}
-                    aria-label="TOP-Parkplatz öffnen"
-                    title="TOP-Parkplatz öffnen und weitere Excel-Listen importieren"
-                  >
-                    <svg className="parkingSvg" viewBox="0 0 32 32" aria-hidden="true" focusable="false">
-                      <rect x="20" y="2" width="10" height="14" rx="2" />
-                      <path d="M23 13V5h3a2.5 2.5 0 0 1 0 5h-3" />
-                      <path d="M3 21l2-6h12l2 6v5H3zM5 21h14" />
-                      <circle cx="7" cy="26" r="1.3" />
-                      <circle cx="16" cy="26" r="1.3" />
-                    </svg>
-                  </button>
-                  <button
-                    type="button"
-                    className="iconButton importButton"
-                    onClick={triggerAgendaImport}
-                    aria-label="Agenda aus Excel importieren"
-                    title="Agenda aus Excel importieren"
-                  >
-                    <svg className="iconSvg" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
-                      <path d="M12 4v10" />
-                      <path d="M8 10l4 4 4-4" />
-                      <rect x="4" y="15" width="16" height="5" rx="1.6" />
-                    </svg>
-                  </button>
-                </div>
+                <button
+                  type="button"
+                  className="iconButton projectLoadButton"
+                  onClick={loadProject}
+                  disabled={projectBusy}
+                  aria-label="Projekt laden"
+                  title="Gespeichertes .sitzungsbuddy-Projekt laden"
+                >
+                  <svg className="iconSvg" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+                    <path d="M3 8V5h7l2 3h9v13H3z" />
+                    <path d="M3 11h18l-2 10H5z" />
+                    <path d="M12 12v6m-3-3 3 3 3-3" />
+                  </svg>
+                </button>
+                <button
+                  type="button"
+                  className="iconButton exportButton"
+                  onClick={exportAsRunPdf}
+                  aria-label="AsRun Log als PDF exportieren"
+                  title="AsRun Log als PDF exportieren"
+                >
+                  <svg className="iconSvg" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+                    <rect x="4" y="9" width="14" height="11" rx="2" />
+                    <path d="M13 4h7v7" />
+                    <path d="M20 4l-9 9" />
+                  </svg>
+                </button>
+                <button
+                  type="button"
+                  className="iconButton parkingHeaderButton"
+                  onClick={() => setIsParkingOpen(true)}
+                  aria-label="TOP-Parkplatz öffnen"
+                  title="TOP-Parkplatz öffnen und weitere Excel-Listen importieren"
+                >
+                  <svg className="parkingSvg" viewBox="0 0 32 32" aria-hidden="true" focusable="false">
+                    <rect x="20" y="2" width="10" height="14" rx="2" />
+                    <path d="M23 13V5h3a2.5 2.5 0 0 1 0 5h-3" />
+                    <path d="M3 21l2-6h12l2 6v5H3zM5 21h14" />
+                    <circle cx="7" cy="26" r="1.3" />
+                    <circle cx="16" cy="26" r="1.3" />
+                  </svg>
+                </button>
+                <button
+                  type="button"
+                  className="iconButton importButton"
+                  onClick={triggerAgendaImport}
+                  aria-label="Agenda aus Excel importieren"
+                  title="Agenda aus Excel importieren"
+                >
+                  <svg className="iconSvg" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+                    <path d="M12 4v10" />
+                    <path d="M8 10l4 4 4-4" />
+                    <rect x="4" y="15" width="16" height="5" rx="1.6" />
+                  </svg>
+                </button>
               </div>
             </div>
             <p className="spaceHint">Leertaste = Nächster TOP · Strg+Leertaste = Zurück</p>
@@ -3774,9 +3820,9 @@ function App() {
           >
             <h3>Streaming starten?</h3>
             <p className="stopConfirmText">
-              Die schreibgeschützte Beameransicht wird über einen öffentlichen Cloudflare-Link erreichbar. Alle mit dem
-              vollständigen Link können sie ohne Anmeldung sehen. Bitte nur mit Freigabe der IT und für geeignete
-              Sitzungsdaten starten.
+              Die schreibgeschützte Beameransicht wird über Cloudflare erreichbar. Teilnehmende benötigen den Link und
+              einen getrennt weitergegebenen Zugangscode. Cloudflare verarbeitet die übertragenen Sitzungsdaten.
+              Bitte nur mit Freigabe der IT und für geeignete Sitzungsdaten starten.
             </p>
             <div className="settingsActions">
               <button type="button" className="settingsButton ghost" onClick={() => setIsStreamConfirmOpen(false)}>Abbrechen</button>
@@ -3922,14 +3968,16 @@ function App() {
               einen temporären Cloudflare Quick Tunnel. Das Programm <strong>cloudflared</strong> muss dafür separat auf
               dem Sitzungsrechner installiert sein (macOS: <code>brew install cloudflared</code>; Windows:
               <code> winget install Cloudflare.cloudflared</code>). Docker ist nicht nötig. Sitzungsbuddy startet einen
-              lokalen Dienst auf einer privaten IP mit zufälligem Port und verbindet ihn ausgehend mit Cloudflare.
-              <strong> Link kopieren</strong> kopiert die öffentliche HTTPS-Adresse einschließlich des geheimen Pfads.
-              Die Ansicht aktualisiert sich automatisch und enthält keine Operator-Knöpfe. Mit
+              lokalen Dienst nur auf diesem Rechner und verbindet ihn ausgehend mit Cloudflare.
+              <strong> Link kopieren</strong> kopiert die öffentliche HTTPS-Adresse. Mit
+              <strong> Zugangscode kopieren</strong> kopierst Du den separat erzeugten Code; gib ihn über einen getrennten
+              Kanal weiter. Der Code wird im Kopfbereich nicht offen angezeigt. Ohne Code
+              zeigt der Browser keine Sitzungsdaten. Die Ansicht aktualisiert sich automatisch und enthält keine
+              Operator-Knöpfe. Mit
               <strong> Streaming beenden</strong> werden Tunnel und lokaler Dienst geschlossen; der Link ist danach
               ungültig. Zwischen den Geräten ist keine direkte IP-Verbindung nötig, beide Seiten müssen Cloudflare aber
-              erreichen können. Die URL ist öffentlich erreichbar für alle, die den Link kennen; sie ist nicht durch eine
-              zusätzliche Anmeldung geschützt. Cloudflare kann die übertragenen Daten verarbeiten. Vertrauliche Agenden
-              nur nach ausdrücklicher Freigabe durch eure IT streamen.
+              erreichen können. Cloudflare kann die übertragenen Daten verarbeiten. Vertrauliche Agenden nur nach
+              ausdrücklicher Freigabe durch eure IT streamen.
             </p>
 
             <h4 className="helpSectionTitle">2) Session-Steuerung</h4>

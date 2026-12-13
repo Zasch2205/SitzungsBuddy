@@ -15,7 +15,25 @@ permissions:
   contents: write
 
 jobs:
+  rust-security-audit:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.release_tag || github.ref }}
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install RustSec audit tool
+        run: cargo install cargo-audit --version 0.23.0 --locked
+
+      - name: Audit Rust dependencies
+        run: cargo audit --file src-tauri/Cargo.lock
+
   publish-tauri:
+    needs: rust-security-audit
     strategy:
       fail-fast: false
       matrix:
@@ -40,8 +58,14 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci
 
+      - name: Audit dependencies
+        run: npm audit --audit-level=high
+
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
+
+      - name: Test Rust backend
+        run: cargo test --manifest-path src-tauri/Cargo.toml --locked
 
       - name: Build and publish Tauri release
         uses: tauri-apps/tauri-action@v0
@@ -54,8 +78,12 @@ jobs:
             Automatischer Release-Build für SitzungsBuddy.
 
             Enthaltene Installer:
-            - macOS: .app / .dmg (je nach Bundle-Target)
-            - Windows: NSIS Setup (.exe) und/oder MSI (.msi)
+            - macOS: .app / .dmg ohne Developer-ID-Notarisierung
+            - Windows: NSIS Setup (.exe) und/oder MSI (.msi) ohne Authenticode-Signatur
+
+            Diese GitHub-Downloads sind technische Testpakete. Der Mac-App-Store-Build
+            wird separat mit Apple Distribution signiert. Für vertrauenswürdige öffentliche
+            Installer werden Developer-ID- und Windows-Code-Signing-Zertifikate benötigt.
           releaseDraft: true
           prerelease: false
 
@@ -79,8 +107,14 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci
 
+      - name: Audit dependencies
+        run: npm audit --audit-level=high
+
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
+
+      - name: Test Rust backend
+        run: cargo test --manifest-path src-tauri/Cargo.toml --locked
 
       - name: Build portable executable (no installer)
         run: npm run tauri build -- --no-bundle
@@ -104,6 +138,7 @@ jobs:
 
           Hinweis:
           - Microsoft Edge WebView2 Runtime muss auf dem System installiert sein.
+          - Diese portable EXE ist derzeit nicht digital signiert.
           '@ | Set-Content -Path "$portableDir/README.txt" -Encoding UTF8
 
           Compress-Archive -Path "$portableDir/*" -DestinationPath "Sitzungsbuddy_${version}_windows_x64_portable.zip" -Force

@@ -330,6 +330,61 @@ p {
   color: #1b334d;
 }
 
+.accessOverlay {
+  position: fixed;
+  inset: 0;
+  z-index: 10;
+  display: grid;
+  place-items: center;
+  padding: 1rem;
+  background: rgb(20 35 55 / 82%);
+}
+
+.accessOverlay[hidden] {
+  display: none;
+}
+
+.accessCard {
+  display: grid;
+  gap: 0.8rem;
+  width: min(28rem, 100%);
+  padding: 1.5rem;
+  border-radius: 0.9rem;
+  background: #fff;
+  color: #173049;
+  box-shadow: 0 10px 35px rgb(0 0 0 / 25%);
+}
+
+.accessCard h2 {
+  font-size: 1.55rem;
+}
+
+.accessCard label {
+  font-weight: 700;
+}
+
+.accessCard input,
+.accessCard button {
+  min-height: 2.8rem;
+  padding: 0.4rem 0.65rem;
+  border: 2px solid #1b334d;
+  border-radius: 0.5rem;
+  font: inherit;
+}
+
+.accessCard button {
+  background: #194c79;
+  color: #fff;
+  font-weight: 800;
+  cursor: pointer;
+}
+
+.accessCard #accessMessage {
+  min-height: 1.2rem;
+  color: #a51b2b;
+  font-weight: 700;
+}
+
 @media (max-width: 950px) {
   .headerTop {
     grid-template-columns: minmax(0, 1fr) auto;

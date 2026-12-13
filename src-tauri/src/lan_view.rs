@@ -1,4 +1,5 @@
 use if_addrs::{get_if_addrs, IfAddr};
+use serde::Serialize;
 use std::{
     io::{BufRead, BufReader, Read},
     net::{Ipv4Addr, SocketAddrV4},
@@ -20,6 +21,20 @@ const VIEW_JS: &[u8] = include_bytes!("../lan_view/view.js");
 const LOGO_PNG: &[u8] = include_bytes!("../../src/assets/sitzungsbuddy-logo-original.png");
 const MAX_SNAPSHOT_BYTES: usize = 2 * 1024 * 1024;
 const TUNNEL_START_TIMEOUT: Duration = Duration::from_secs(45);
+const ACCESS_CODE_ALPHABET: &[u8; 32] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ViewMode {
+    Lan,
+    Stream,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StreamAccess {
+    url: String,
+    access_code: String,
+}
 
 #[derive(Default)]
 pub struct LanViewManager {
@@ -27,9 +42,11 @@ pub struct LanViewManager {
 }
 
 struct ActiveLanView {
+    mode: ViewMode,
     url: String,
     origin: String,
     token: String,
+    access_code: Option<String>,
     shutdown: Arc<AtomicBool>,
     worker: JoinHandle<()>,
     snapshot: Arc<RwLock<Vec<u8>>>,
@@ -43,17 +60,32 @@ struct ActiveTunnel {
 
 impl LanViewManager {
     fn start(&self) -> Result<String, String> {
+        self.start_view(ViewMode::Lan).map(|(url, _)| url)
+    }
+
+    fn start_view(&self, mode: ViewMode) -> Result<(String, Option<String>), String> {
         let mut active = self
             .active
             .lock()
             .map_err(|_| "LAN-Freigabe konnte nicht gestartet werden.".to_string())?;
 
         if let Some(existing) = active.as_ref() {
-            return Ok(existing.url.clone());
+            if existing.mode != mode {
+                return Err(
+                    "Eine andere Browserfreigabe ist bereits aktiv. Bitte zuerst beenden."
+                        .to_string(),
+                );
+            }
+            return Ok((existing.url.clone(), existing.access_code.clone()));
         }
 
-        let lan_ip = select_lan_address()?;
-        let server = Server::http(SocketAddrV4::new(lan_ip, 0))
+        // Cloudflare verbindet sich ausschließlich über Loopback. Die separate LAN-Ansicht
+        // bleibt auf der privaten Netzwerkschnittstelle erreichbar.
+        let bind_ip = match mode {
+            ViewMode::Lan => select_lan_address()?,
+            ViewMode::Stream => Ipv4Addr::LOCALHOST,
+        };
+        let server = Server::http(SocketAddrV4::new(bind_ip, 0))
             .map_err(|error| format!("LAN-Freigabe konnte nicht gestartet werden: {error}"))?;
         let port = server
             .server_addr()
@@ -68,13 +100,18 @@ impl LanViewManager {
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect::<String>();
-        let origin = format!("http://{lan_ip}:{port}");
+        let access_code = match mode {
+            ViewMode::Lan => None,
+            ViewMode::Stream => Some(generate_access_code()?),
+        };
+        let origin = format!("http://{bind_ip}:{port}");
         let url = format!("{origin}/{token}/");
         let shutdown = Arc::new(AtomicBool::new(false));
         let snapshot = Arc::new(RwLock::new(b"{}".to_vec()));
         let worker_shutdown = Arc::clone(&shutdown);
         let worker_snapshot = Arc::clone(&snapshot);
         let worker_token = token.clone();
+        let worker_access_code = access_code.clone();
 
         let worker = thread::Builder::new()
             .name("sitzungsbuddy-lan-view".to_string())
@@ -86,7 +123,12 @@ impl LanViewManager {
                                 let _ = request.respond(Response::empty(StatusCode(404)));
                                 break;
                             }
-                            serve_request(request, &worker_token, &worker_snapshot);
+                            serve_request(
+                                request,
+                                &worker_token,
+                                worker_access_code.as_deref(),
+                                &worker_snapshot,
+                            );
                         }
                         Ok(None) => {}
                         Err(_) => break,
@@ -96,19 +138,23 @@ impl LanViewManager {
             .map_err(|_| "LAN-Freigabe konnte nicht gestartet werden.".to_string())?;
 
         *active = Some(ActiveLanView {
+            mode,
             url: url.clone(),
             origin,
             token,
+            access_code: access_code.clone(),
             shutdown,
             worker,
             snapshot,
             tunnel: None,
         });
-        Ok(url)
+        Ok((url, access_code))
     }
 
-    fn start_stream(&self) -> Result<String, String> {
-        let local_url = self.start()?;
+    fn start_stream(&self) -> Result<StreamAccess, String> {
+        let (local_url, access_code) = self.start_view(ViewMode::Stream)?;
+        let access_code =
+            format_access_code(&access_code.ok_or_else(|| "Zugangscode fehlt.".to_string())?);
         let receiver = {
             let mut active = self
                 .active
@@ -118,10 +164,11 @@ impl LanViewManager {
                 .as_mut()
                 .ok_or_else(|| "Lokale Browseransicht ist nicht verfügbar.".to_string())?;
             if let Some(tunnel) = running.tunnel.as_ref() {
-                return tunnel
+                let url = tunnel
                     .public_url
                     .clone()
                     .ok_or_else(|| "Streaming wird bereits gestartet.".to_string());
+                return url.map(|url| StreamAccess { url, access_code });
             }
 
             let (child, receiver) = match spawn_cloudflared(&running.origin) {
@@ -143,7 +190,7 @@ impl LanViewManager {
         if result.is_err() {
             let _ = self.stop();
         }
-        result
+        result.map(|url| StreamAccess { url, access_code })
     }
 
     fn await_stream_url(
@@ -259,7 +306,7 @@ impl LanViewManager {
             .map_err(|_| "LAN-Link konnte nicht kopiert werden.".to_string())
     }
 
-    fn stream_status(&self) -> Result<Option<String>, String> {
+    fn stream_status(&self) -> Result<Option<StreamAccess>, String> {
         let mut active = self
             .active
             .lock()
@@ -277,25 +324,53 @@ impl LanViewManager {
             .map_err(|_| "Streaming-Prozess konnte nicht geprüft werden.".to_string())?
             .is_some();
         let url = tunnel.public_url.clone();
+        let access_code = running.access_code.as_deref().map(format_access_code);
         drop(active);
         if exited {
             self.stop()?;
             return Ok(None);
         }
 
-        Ok(url)
+        Ok(url
+            .zip(access_code)
+            .map(|(url, access_code)| StreamAccess { url, access_code }))
     }
 
     fn copy_stream_link(&self) -> Result<(), String> {
-        let url = self
+        let access = self
             .stream_status()?
             .ok_or_else(|| "Streaming-Link ist nicht verfügbar.".to_string())?;
         let mut clipboard = arboard::Clipboard::new()
             .map_err(|_| "Zwischenablage konnte nicht geöffnet werden.".to_string())?;
         clipboard
-            .set_text(url)
+            .set_text(access.url)
             .map_err(|_| "Streaming-Link konnte nicht kopiert werden.".to_string())
     }
+
+    fn copy_stream_access_code(&self) -> Result<(), String> {
+        let access = self
+            .stream_status()?
+            .ok_or_else(|| "Streaming-Zugangscode ist nicht verfügbar.".to_string())?;
+        let mut clipboard = arboard::Clipboard::new()
+            .map_err(|_| "Zwischenablage konnte nicht geöffnet werden.".to_string())?;
+        clipboard
+            .set_text(access.access_code)
+            .map_err(|_| "Streaming-Zugangscode konnte nicht kopiert werden.".to_string())
+    }
+}
+
+fn generate_access_code() -> Result<String, String> {
+    let mut random = [0u8; 10];
+    getrandom::fill(&mut random)
+        .map_err(|_| "Zugangscode konnte nicht sicher erzeugt werden.".to_string())?;
+    Ok(random
+        .iter()
+        .map(|byte| ACCESS_CODE_ALPHABET[(byte & 31) as usize] as char)
+        .collect())
+}
+
+fn format_access_code(code: &str) -> String {
+    format!("{}-{}", &code[..5], &code[5..])
 }
 
 fn cloudflared_command() -> Command {
@@ -416,14 +491,38 @@ fn select_lan_address() -> Result<Ipv4Addr, String> {
         })
 }
 
-fn serve_request(request: Request, token: &str, snapshot: &Arc<RwLock<Vec<u8>>>) {
+fn access_code_matches(expected: &str, actual: &str) -> bool {
+    if expected.len() != actual.len() {
+        return false;
+    }
+    let difference = expected
+        .bytes()
+        .zip(actual.bytes())
+        .fold(0u8, |difference, (left, right)| difference | (left ^ right));
+    difference == 0
+}
+
+fn serve_request(
+    request: Request,
+    token: &str,
+    access_code: Option<&str>,
+    snapshot: &Arc<RwLock<Vec<u8>>>,
+) {
     let prefix = format!("/{token}/");
     let url = request.url();
+    let state_path = format!("{prefix}state");
     let permitted_path = url == prefix
         || url == format!("{prefix}view.css")
         || url == format!("{prefix}view.js")
         || url == format!("{prefix}logo.png")
-        || url == format!("{prefix}state");
+        || url == state_path;
+    let authorized = access_code.is_none_or(|expected| {
+        request
+            .headers()
+            .iter()
+            .find(|header| header.field.equiv("X-Sitzungsbuddy-Code"))
+            .is_some_and(|header| access_code_matches(expected, header.value.as_str()))
+    });
     let (status, mime, body): (u16, &str, Vec<u8>) = if !permitted_path {
         (404, "text/plain; charset=utf-8", b"Nicht gefunden".to_vec())
     } else if request.method() != &Method::Get {
@@ -431,6 +530,12 @@ fn serve_request(request: Request, token: &str, snapshot: &Arc<RwLock<Vec<u8>>>)
             405,
             "text/plain; charset=utf-8",
             b"Nicht verfuegbar".to_vec(),
+        )
+    } else if url == state_path && !authorized {
+        (
+            401,
+            "text/plain; charset=utf-8",
+            b"Zugangscode erforderlich".to_vec(),
         )
     } else if url == prefix {
         (200, "text/html; charset=utf-8", VIEW_HTML.to_vec())
@@ -460,7 +565,7 @@ fn serve_request(request: Request, token: &str, snapshot: &Arc<RwLock<Vec<u8>>>)
         ("X-Frame-Options", "DENY"),
         (
             "Content-Security-Policy",
-            "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'",
+            "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
         ),
     ] {
         response.add_header(Header::from_bytes(name, value).expect("fester HTTP-Header"));
@@ -513,7 +618,7 @@ pub fn copy_lan_view_link(
 }
 
 #[tauri::command]
-pub async fn start_stream_view(window: WebviewWindow) -> Result<String, String> {
+pub async fn start_stream_view(window: WebviewWindow) -> Result<StreamAccess, String> {
     require_main_window(&window)?;
     let app_handle = window.app_handle().clone();
     tauri::async_runtime::spawn_blocking(move || {
@@ -527,7 +632,7 @@ pub async fn start_stream_view(window: WebviewWindow) -> Result<String, String> 
 pub fn stream_view_status(
     window: WebviewWindow,
     manager: State<'_, LanViewManager>,
-) -> Result<Option<String>, String> {
+) -> Result<Option<StreamAccess>, String> {
     require_main_window(&window)?;
     manager.stream_status()
 }
@@ -539,4 +644,65 @@ pub fn copy_stream_view_link(
 ) -> Result<(), String> {
     require_main_window(&window)?;
     manager.copy_stream_link()
+}
+
+#[tauri::command]
+pub fn copy_stream_view_code(
+    window: WebviewWindow,
+    manager: State<'_, LanViewManager>,
+) -> Result<(), String> {
+    require_main_window(&window)?;
+    manager.copy_stream_access_code()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{LanViewManager, ViewMode};
+    use std::{
+        io::{Read, Write},
+        net::TcpStream,
+        time::Duration,
+    };
+
+    fn get_state(url: &str, code: Option<&str>) -> String {
+        let location = url.strip_prefix("http://").unwrap();
+        let (authority, token_path) = location.split_once('/').unwrap();
+        let mut stream = TcpStream::connect(authority).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let code_header = code
+            .map(|value| format!("X-Sitzungsbuddy-Code: {value}\r\n"))
+            .unwrap_or_default();
+        write!(
+            stream,
+            "GET /{token_path}state HTTP/1.1\r\nHost: {authority}\r\n{code_header}Connection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        response
+    }
+
+    #[test]
+    fn streaming_state_requires_code_and_stays_on_loopback() {
+        let manager = LanViewManager::default();
+        let (url, code) = manager.start_view(ViewMode::Stream).unwrap();
+        assert!(url.starts_with("http://127.0.0.1:"));
+        manager
+            .update(serde_json::json!({ "rows": [], "meetingTitle": "Vertraulich" }))
+            .unwrap();
+
+        let missing = get_state(&url, None);
+        assert!(missing.starts_with("HTTP/1.1 401"));
+        assert!(!missing.contains("Vertraulich"));
+
+        let wrong = get_state(&url, Some("AAAAAAAAAA"));
+        assert!(wrong.starts_with("HTTP/1.1 401"));
+
+        let valid = get_state(&url, code.as_deref());
+        assert!(valid.starts_with("HTTP/1.1 200"));
+        assert!(valid.contains("Vertraulich"));
+        manager.stop().unwrap();
+    }
 }

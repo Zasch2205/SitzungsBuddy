@@ -131,13 +131,12 @@ p {
 }
 
 .streamShareControls {
-  display: flex;
-  flex-direction: column;
+  display: grid;
+  grid-template-columns: repeat(2, 7.1rem);
   gap: 0.45rem;
 }
 
 .streamShareButton {
-  min-width: 7.1rem;
   min-height: 3rem;
   padding: 0.3rem 0.55rem;
   border: 2px solid #0f1d2d;
@@ -148,6 +147,10 @@ p {
   font-size: 0.9rem;
   font-weight: 800;
   cursor: pointer;
+}
+
+.streamShareButton.primary {
+  grid-column: 1 / -1;
 }
 
 .streamShareButton.active {
@@ -161,6 +164,7 @@ p {
 
 .streamShareButton:disabled {
   opacity: 0.5;
+  filter: saturate(0.45);
   cursor: not-allowed;
 }
 
@@ -449,21 +453,8 @@ p {
 }
 
 .actionMainButtons {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-end;
-  gap: 0.65rem;
-}
-
-.importActionRow {
-  display: flex;
-  align-items: center;
-  gap: 0.55rem;
-}
-
-.projectActionRow {
-  display: flex;
-  align-items: center;
+  display: grid;
+  grid-template-columns: repeat(2, 3.8rem);
   gap: 0.55rem;
 }
 
