@@ -397,19 +397,28 @@ fn cloudflared_command() -> Command {
     Command::new("cloudflared")
 }
 
-fn forward_cloudflared_output<R: Read + Send + 'static>(stream: R, sender: Sender<String>) {
+fn forward_cloudflared_output<R: Read + Send + 'static>(
+    stream: R,
+    sender: Sender<String>,
+) -> JoinHandle<()> {
     thread::spawn(move || {
+        let mut sender = Some(sender);
         for line in BufReader::new(stream).lines() {
             match line {
                 Ok(line) => {
-                    if sender.send(line).is_err() {
-                        break;
+                    // Nach dem Start wird der Empfänger freigegeben. Die Pipes müssen
+                    // trotzdem offen bleiben, damit spätere cloudflared-Logs den
+                    // Tunnelprozess nicht mit einem Broken-Pipe-Fehler beenden.
+                    if let Some(channel) = sender.as_ref() {
+                        if channel.send(line).is_err() {
+                            sender = None;
+                        }
                     }
                 }
                 _ => break,
             }
         }
-    });
+    })
 }
 
 fn spawn_cloudflared(origin: &str) -> Result<(Child, Receiver<String>), String> {
@@ -429,10 +438,10 @@ fn spawn_cloudflared(origin: &str) -> Result<(Child, Receiver<String>), String> 
 
     let (sender, receiver) = mpsc::channel();
     if let Some(stdout) = child.stdout.take() {
-        forward_cloudflared_output(stdout, sender.clone());
+        let _ = forward_cloudflared_output(stdout, sender.clone());
     }
     if let Some(stderr) = child.stderr.take() {
-        forward_cloudflared_output(stderr, sender);
+        let _ = forward_cloudflared_output(stderr, sender);
     }
     Ok((child, receiver))
 }
@@ -657,12 +666,51 @@ pub fn copy_stream_view_code(
 
 #[cfg(test)]
 mod tests {
-    use super::{LanViewManager, ViewMode};
+    use super::{forward_cloudflared_output, LanViewManager, ViewMode};
     use std::{
         io::{Read, Write},
         net::TcpStream,
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            mpsc, Arc,
+        },
         time::Duration,
     };
+
+    struct ChunkedReader {
+        chunks: std::vec::IntoIter<Vec<u8>>,
+        chunks_read: Arc<AtomicUsize>,
+    }
+
+    impl Read for ChunkedReader {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            let Some(chunk) = self.chunks.next() else {
+                return Ok(0);
+            };
+            buffer[..chunk.len()].copy_from_slice(&chunk);
+            self.chunks_read.fetch_add(1, Ordering::SeqCst);
+            Ok(chunk.len())
+        }
+    }
+
+    #[test]
+    fn cloudflared_output_is_drained_after_startup_receiver_closes() {
+        let chunks_read = Arc::new(AtomicUsize::new(0));
+        let reader = ChunkedReader {
+            chunks: vec![
+                b"Tunnel gestartet\n".to_vec(),
+                b"Tunnel meldet sich spaeter\n".to_vec(),
+            ]
+            .into_iter(),
+            chunks_read: Arc::clone(&chunks_read),
+        };
+        let (sender, receiver) = mpsc::channel();
+        drop(receiver);
+
+        forward_cloudflared_output(reader, sender).join().unwrap();
+
+        assert_eq!(chunks_read.load(Ordering::SeqCst), 2);
+    }
 
     fn get_state(url: &str, code: Option<&str>) -> String {
         let location = url.strip_prefix("http://").unwrap();

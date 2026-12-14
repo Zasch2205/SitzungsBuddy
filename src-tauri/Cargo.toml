@@ -1,6 +1,6 @@
 [package]
 name = "sitzungsbuddy"
-version = "1.3.2"
+version = "1.3.3"
 description = "Sitzungsbuddy desktop app"
 authors = ["Sitzungsbuddy Team"]
 edition = "2021"
